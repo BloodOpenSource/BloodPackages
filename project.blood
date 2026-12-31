@@ -1,0 +1,972 @@
+namespace bpkg.project
+
+pub struct InstallResult {
+    pub project_dir: str,
+    pub name: str,
+    pub version: str,
+    pub lock: bpkg.lockfile.LockFile,
+    pub packages: Vec<bpkg.lockfile.LockedPackage>,
+    pub installed: Vec<str>,
+    pub removed: Vec<str>,
+    pub changed: bool,
+    pub frozen: bool,
+    pub up_to_date: bool,
+}
+
+pub struct AddResult {
+    pub dependency: bpkg.manifest.Dependency,
+    pub result: InstallResult,
+}
+
+pub struct RemoveResult {
+    pub dependency: bpkg.manifest.Dependency,
+    pub result: InstallResult,
+}
+
+pub struct OutdatedRow {
+    pub name: str,
+    pub current: str,
+    pub wanted: str,
+    pub latest: str,
+    pub dev: bool,
+    pub source: str,
+}
+
+pub struct ListRow {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+    pub dev: bool,
+    pub direct: bool,
+    pub prod_direct: bool,
+    pub dependencies: Vec<str>,
+    pub registry: str,
+    pub path: str,
+}
+
+pub struct TreeNode {
+    pub name: str,
+    pub version: str,
+    pub spec: str,
+    pub dev: bool,
+    pub cycle: bool,
+    pub children: Vec<TreeNode>,
+}
+
+pub struct WhyResult {
+    pub name: str,
+    pub found: bool,
+    pub version: str,
+    pub direct: bool,
+    pub dev: bool,
+    pub spec: str,
+    pub paths: Vec<Vec<str>>,
+}
+
+pub fn current_dir() -> str needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let raw: str = std.path.resolve(".") catch {
+        _ => fail bpkg.core.AppError { kind: "io_error", message: "cannot determine the current directory" }
+    }
+    bpkg.core.clean_rel(raw)
+}
+
+pub fn find_project_dir(start: str) -> str needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let cur: str = bpkg.core.clean_rel(start.clone())
+    let probe: str = cur.clone()
+    while true {
+        if bpkg.core.fs_exists(bpkg.core.path_join(probe.clone(), "package.blood")) {
+            return probe
+        }
+        match bpkg.core.path_dirname(probe.clone()) {
+            .Some(parent) => {
+                if parent == probe || parent == "." || parent == "/" {
+                    break
+                }
+                probe = parent
+            }
+            .None => break,
+        }
+    }
+    fail bpkg.core.AppError { kind: "no_project", message: "no package.blood found in ${cur} (run `bpkg init` or `bpkg new NAME`)" }
+}
+
+fn lock_outdated(msg: str) -> bpkg.core.AppError {
+    bpkg.core.app_error("lock_outdated", "bloodpkg.lock is out of date: ${msg}")
+}
+
+fn req_path_abs(req: bpkg.resolver.Requirement) -> str {
+    if bpkg.core.is_abs_path(req.constraint) {
+        return bpkg.core.clean_rel(req.constraint.clone())
+    }
+    bpkg.core.clean_rel(bpkg.core.path_join(req.base_dir.clone(), req.constraint.clone()))
+}
+
+fn same_path(a: str, b: str) -> bool {
+    bpkg.core.lower_ascii(bpkg.core.clean_rel(a)) == bpkg.core.lower_ascii(bpkg.core.clean_rel(b))
+}
+
+fn req_matches_locked(req: bpkg.resolver.Requirement, p: bpkg.lockfile.LockedPackage, project_dir: str) -> bool {
+    if req.name != p.name {
+        return false
+    }
+    if req.kind == "registry" {
+        if p.source != "registry" {
+            return false
+        }
+        let parsed = bpkg.versions.parse_constraint(req.constraint.clone()) catch { _ => return false }
+        return bpkg.versions.matches_relaxed(parsed, p.version.clone())
+    }
+    if req.kind == "path" {
+        if p.source != "path" {
+            return false
+        }
+        let want: str = req_path_abs(req)
+        let locked_abs: str = if bpkg.core.is_abs_path(p.path.clone()) {
+            bpkg.core.clean_rel(p.path.clone())
+        } else {
+            bpkg.core.clean_rel(bpkg.core.path_join(project_dir.clone(), p.path.clone()))
+        }
+        return same_path(want, locked_abs)
+    }
+    if req.kind == "git" {
+        if p.source != "git" || p.url != req.constraint {
+            return false
+        }
+        if req.git_ref.len() == 0u64 {
+            return true
+        }
+        return p.git_ref == req.git_ref || p.commit == req.git_ref
+    }
+    false
+}
+
+fn reachable_names(lock: bpkg.lockfile.LockFile, roots: Vec<str>) -> Vec<str> fails { bpkg.core.AppError } {
+    let seen: Vec<str> = []
+    let queue: Vec<str> = []
+    for r in roots {
+        if !seen.contains(r.clone()) {
+            seen.push(r.clone())
+            queue.push(r.clone())
+        }
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let name: str = queue[qi].clone()
+        qi += 1u64
+        let p: bpkg.lockfile.LockedPackage = match bpkg.lockfile.find_locked(lock.clone(), name.clone()) {
+            .Some(found) => found,
+            .None => fail lock_outdated("missing dependency ${name} required by the project (run `bpkg install`)"),
+        }
+        for dep in p.dependencies.clone() {
+            if bpkg.lockfile.find_locked(lock.clone(), dep.clone()) is .None {
+                fail lock_outdated("missing dependency ${dep} required by ${name} (run `bpkg install`)")
+            }
+            if !seen.contains(dep.clone()) {
+                seen.push(dep.clone())
+                queue.push(dep.clone())
+            }
+        }
+    }
+    seen
+}
+
+/// Validates that bloodpkg.lock satisfies the project manifest and returns
+/// lock entries with their dev flags recomputed.
+pub fn validate_lock(project_dir: str, spec: bpkg.manifest.PackageSpec, lock: bpkg.lockfile.LockFile) -> Vec<bpkg.lockfile.LockedPackage> fails { bpkg.core.AppError } {
+    if lock.root != spec.name {
+        fail lock_outdated("root package changed from \"${lock.root}\" to \"${spec.name}\" (run `bpkg install`)")
+    }
+    let reqs: Vec<bpkg.resolver.Requirement> = bpkg.resolver.root_requirements(spec.manifest.clone(), project_dir.clone(), true) catch {
+        e => fail bpkg.core.AppError { kind: e.kind, message: e.message }
+    }
+    let all_roots: Vec<str> = []
+    let prod_roots: Vec<str> = []
+    for r in reqs.clone() {
+        match bpkg.lockfile.find_locked(lock.clone(), r.name.clone()) {
+            .None => fail lock_outdated("missing dependency ${r.name} (required by ${r.required_by}) (run `bpkg install`)"),
+            .Some(p) => {
+                if !req_matches_locked(r.clone(), p.clone(), project_dir.clone()) {
+                    fail lock_outdated("${r.name} ${r.raw} is required by ${r.required_by} but locked to ${p.version} (run `bpkg install`)")
+                }
+            },
+        }
+        if !all_roots.contains(r.name.clone()) {
+            all_roots.push(r.name.clone())
+        }
+        if !r.dev && !prod_roots.contains(r.name.clone()) {
+            prod_roots.push(r.name.clone())
+        }
+    }
+    let all_reachable: Vec<str> = reachable_names(lock.clone(), all_roots)?
+    let prod_reachable: Vec<str> = reachable_names(lock.clone(), prod_roots)?
+    let out: Vec<bpkg.lockfile.LockedPackage> = []
+    for p in lock.packages.clone() {
+        if !all_reachable.contains(p.name.clone()) {
+            fail lock_outdated("contains unused package ${p.name} (run `bpkg install`)")
+        }
+        let expected_dev: bool = !prod_reachable.contains(p.name.clone())
+        if p.dev != expected_dev {
+            fail lock_outdated("dev flag for ${p.name} is out of date (run `bpkg install`)")
+        }
+        let pp: bpkg.lockfile.LockedPackage = p.clone()
+        pp.dev = expected_dev
+        out.push(pp)
+    }
+    bpkg.lockfile.sort_locked(mut out)
+    out
+}
+
+fn locked_candidate(p: bpkg.lockfile.LockedPackage, project_dir: str) -> bpkg.resolver.Candidate {
+    let deps: Vec<bpkg.manifest.Dependency> = []
+    for name in p.dependencies.clone() {
+        deps.push(bpkg.manifest.Dependency { name: name.clone(), raw: "latest".clone(), kind: "registry".clone(), constraint: "latest".clone(), git_ref: "".clone() })
+    }
+    let abs: str = if p.source == "path" {
+        if bpkg.core.is_abs_path(p.path.clone()) {
+            bpkg.core.clean_rel(p.path.clone())
+        } else {
+            bpkg.core.clean_rel(bpkg.core.path_join(project_dir.clone(), p.path.clone()))
+        }
+    } else {
+        "".clone()
+    }
+    bpkg.resolver.Candidate {
+        name: p.name.clone(),
+        version: p.version.clone(),
+        source: p.source.clone(),
+        registry: p.registry.clone(),
+        url: p.url.clone(),
+        git_ref: p.git_ref.clone(),
+        commit: p.commit.clone(),
+        path: abs.clone(),
+        integrity: p.integrity.clone(),
+        dependencies: deps,
+        base_dir: if p.source == "path" { abs.clone() } else { "".clone() },
+        yanked: false,
+        entry: "".clone(),
+        bin: [],
+        dev: p.dev,
+    }
+}
+
+fn manifest_prod_names(m: bpkg.manifest.Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in m.dependencies.clone() {
+        out.push(d.name.clone())
+    }
+    out
+}
+
+fn manifest_dev_names(m: bpkg.manifest.Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in m.dev_dependencies.clone() {
+        out.push(d.name.clone())
+    }
+    out
+}
+
+fn rewrite_root_package(project_dir: str, m: bpkg.manifest.Manifest) -> bool needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let pb_path: str = bpkg.core.path_join(project_dir.clone(), "package.blood")
+    let old_src: str = bpkg.core.fs_read_text(pb_path.clone())?
+    let new_src: str = bpkg.manifest.rewrite_project_deps(old_src.clone(), manifest_prod_names(m.clone()), manifest_dev_names(m.clone()))?
+    if new_src != old_src {
+        bpkg.core.fs_write_atomic(pb_path, new_src)?
+        return true
+    }
+    false
+}
+
+fn merge_names(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a {
+        if !out.contains(x.clone()) {
+            out.push(x.clone())
+        }
+    }
+    for x in b {
+        if !out.contains(x.clone()) {
+            out.push(x.clone())
+        }
+    }
+    // sort
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: str = out[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && out[j.to_u64()] > cur {
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        out[at.to_u64()] = cur
+        i += 1u64
+    }
+    out
+}
+
+fn frozen_install(cfg: bpkg.config.Config, project_dir: str, spec: bpkg.manifest.PackageSpec, lock: bpkg.lockfile.LockFile, frozen_flag: bool) -> InstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let validated: Vec<bpkg.lockfile.LockedPackage> = validate_lock(project_dir.clone(), spec.clone(), lock.clone())?
+    let installed: Vec<str> = []
+    let kept: Vec<bpkg.lockfile.LockedPackage> = []
+    for p in validated.clone() {
+        if p.vendor_hash.len() == 0u64 {
+            fail lock_outdated("missing vendorHash for ${p.name} (run `bpkg install`)")
+        }
+        if p.hash.len() == 0u64 {
+            fail lock_outdated("missing content hash for ${p.name} (run `bpkg install`)")
+        }
+        let vendor_dir: str = bpkg.core.path_join(project_dir.clone(), ".bloodpkg/deps/${p.name.clone()}")
+        let existing_ok: bool = false
+        if bpkg.core.fs_is_dir(vendor_dir.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(vendor_dir.clone(), "package.blood")) {
+            let actual: str = bpkg.core.hash_dir(vendor_dir.clone()) catch { _ => "" }
+            existing_ok = actual == p.vendor_hash
+        }
+        if p.source == "path" {
+            let abs: str = if bpkg.core.is_abs_path(p.path.clone()) {
+                bpkg.core.clean_rel(p.path.clone())
+            } else {
+                bpkg.core.clean_rel(bpkg.core.path_join(project_dir.clone(), p.path.clone()))
+            }
+            if !bpkg.core.fs_is_dir(abs.clone()) {
+                fail lock_outdated("local path dependency ${p.name} is missing at ${p.path} (run `bpkg install`)")
+            }
+            let cur_hash: str = bpkg.core.hash_dir(abs.clone()) catch { _ => "" }
+            if cur_hash != p.hash {
+                fail lock_outdated("local path dependency ${p.name} changed since the lockfile was written (run `bpkg install`)")
+            }
+        }
+        if existing_ok {
+            kept.push(p.clone())
+            continue
+        }
+        let cand: bpkg.resolver.Candidate = locked_candidate(p.clone(), project_dir.clone())
+        let newp: bpkg.lockfile.LockedPackage = bpkg.store.vendor_candidate(cfg.clone(), project_dir.clone(), cand)?
+        if newp.vendor_hash != p.vendor_hash {
+            fail lock_outdated("vendored content for ${p.name}@${p.version} does not match the lockfile (run `bpkg install`)")
+        }
+        if newp.hash != p.hash {
+            fail lock_outdated("source content for ${p.name}@${p.version} does not match the lockfile (run `bpkg install`)")
+        }
+        installed.push(p.name.clone())
+        kept.push(p.clone())
+    }
+    let keep_names: Vec<str> = []
+    for p in kept.clone() {
+        keep_names.push(p.name.clone())
+    }
+    let pruned: Vec<str> = bpkg.store.prune_vendored_deps(project_dir.clone(), keep_names)?
+    let root_changed: bool = rewrite_root_package(project_dir.clone(), spec.manifest.clone())?
+    let workspace_changed: bool = false
+    if kept.len() > 0u64 {
+        workspace_changed = bpkg.store.ensure_project_workspace(project_dir.clone())?
+    }
+    bpkg.store.cleanup_tmp(project_dir.clone())?
+    let changed: bool = installed.len() > 0u64 || pruned.len() > 0u64 || root_changed || workspace_changed
+    let new_lock: bpkg.lockfile.LockFile = bpkg.lockfile.LockFile { schema: 1u64, root: spec.name.clone(), packages: kept.clone() }
+    InstallResult {
+        project_dir: project_dir.clone(),
+        name: spec.name.clone(),
+        version: spec.version.clone(),
+        lock: new_lock,
+        packages: kept.clone(),
+        installed: installed.clone(),
+        removed: pruned.clone(),
+        changed,
+        frozen: frozen_flag,
+        up_to_date: !changed,
+    }
+}
+
+fn install_resolved(cfg: bpkg.config.Config, project_dir: str, spec: bpkg.manifest.PackageSpec, old_lock: Option<bpkg.lockfile.LockFile>, preferred: Vec<bpkg.lockfile.LockedPackage>) -> InstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let reqs: Vec<bpkg.resolver.Requirement> = bpkg.resolver.root_requirements(spec.manifest.clone(), project_dir.clone(), true) catch {
+        e => fail bpkg.core.AppError { kind: e.kind, message: e.message }
+    }
+    let opts: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions {
+        registry: cfg.registry.clone(),
+        offline: cfg.offline,
+        home: cfg.home.clone(),
+        include_dev: true,
+        preferred: preferred.clone(),
+    }
+    let candidates: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve(reqs, opts, spec.name.clone())?
+    let old_pkgs: Vec<bpkg.lockfile.LockedPackage> = match old_lock.clone() {
+        .Some(l) => l.packages.clone(),
+        .None => [],
+    }
+    let installed: Vec<str> = []
+    let kept: Vec<bpkg.lockfile.LockedPackage> = []
+    let keep_names: Vec<str> = []
+    for cand in candidates.clone() {
+        keep_names.push(cand.name.clone())
+        let old_entry: Option<bpkg.lockfile.LockedPackage> = bpkg.lockfile.find_locked(bpkg.lockfile.LockFile { schema: 1u64, root: spec.name.clone(), packages: old_pkgs.clone() }, cand.name.clone())
+        let pre_ok: bool = false
+        if old_entry is .Some(op) {
+            let vendor_dir: str = bpkg.core.path_join(project_dir.clone(), ".bloodpkg/deps/${cand.name.clone()}")
+            if bpkg.core.fs_is_dir(vendor_dir.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(vendor_dir.clone(), "package.blood")) {
+                let actual: str = bpkg.core.hash_dir(vendor_dir.clone()) catch { _ => "" }
+                pre_ok = actual == op.vendor_hash && op.vendor_hash.len() > 0u64
+            }
+        }
+        let locked: bpkg.lockfile.LockedPackage = bpkg.store.vendor_candidate(cfg.clone(), project_dir.clone(), cand.clone())?
+        let changed_entry: bool = true
+        if old_entry is .Some(op) {
+            if bpkg.lockfile.same_resolution(op.clone(), locked.clone()) && op.hash == locked.hash && op.vendor_hash == locked.vendor_hash && op.dev == locked.dev && pre_ok {
+                changed_entry = false
+            }
+        }
+        if changed_entry {
+            installed.push(cand.name.clone())
+        }
+        kept.push(locked)
+    }
+    let old_names: Vec<str> = []
+    for p in old_pkgs.clone() {
+        old_names.push(p.name.clone())
+    }
+    let lock_removed: Vec<str> = []
+    for n in old_names.clone() {
+        if !keep_names.contains(n.clone()) {
+            lock_removed.push(n.clone())
+        }
+    }
+    let pruned: Vec<str> = bpkg.store.prune_vendored_deps(project_dir.clone(), keep_names)?
+    let removed: Vec<str> = merge_names(lock_removed, pruned)
+    let root_changed: bool = rewrite_root_package(project_dir.clone(), spec.manifest.clone())?
+    let workspace_changed: bool = false
+    if kept.len() > 0u64 {
+        workspace_changed = bpkg.store.ensure_project_workspace(project_dir.clone())?
+    }
+    bpkg.store.cleanup_tmp(project_dir.clone())?
+    let new_lock: bpkg.lockfile.LockFile = bpkg.lockfile.LockFile { schema: 1u64, root: spec.name.clone(), packages: kept.clone() }
+    bpkg.lockfile.save_lock(project_dir.clone(), new_lock.clone())?
+    let changed: bool = installed.len() > 0u64 || removed.len() > 0u64 || root_changed || workspace_changed || old_lock is .None
+    InstallResult {
+        project_dir: project_dir.clone(),
+        name: spec.name.clone(),
+        version: spec.version.clone(),
+        lock: new_lock,
+        packages: kept.clone(),
+        installed: installed.clone(),
+        removed: removed.clone(),
+        changed,
+        frozen: false,
+        up_to_date: !changed,
+    }
+}
+
+pub fn install_project(cfg: bpkg.config.Config, project_dir: str, frozen: bool) -> InstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    if !spec.manifest_exists {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "bloodpkg.json not found in ${dir} (run `bpkg init` or `bpkg add` first)" }
+    }
+    let old_lock: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    if frozen {
+        let lk: bpkg.lockfile.LockFile = match old_lock.clone() {
+            .Some(l) => l,
+            .None => fail bpkg.core.AppError { kind: "lock_missing", message: "bloodpkg.lock is missing; run `bpkg install` without --frozen first" },
+        }
+        return frozen_install(cfg, dir, spec, lk, true)?
+    }
+    if cfg.offline && old_lock is .Some(l) {
+        return frozen_install(cfg, dir, spec, l.clone(), false)?
+    }
+    let preferred: Vec<bpkg.lockfile.LockedPackage> = match old_lock.clone() {
+        .Some(l) => l.packages.clone(),
+        .None => [],
+    }
+    install_resolved(cfg, dir, spec, old_lock, preferred)?
+}
+
+pub fn update_project(cfg: bpkg.config.Config, project_dir: str, names: Vec<str>) -> InstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    if !spec.manifest_exists {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "bloodpkg.json not found in ${dir}" }
+    }
+    let old_lock: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    if old_lock is .None {
+        return install_project(cfg, dir, false)?
+    }
+    let lock: bpkg.lockfile.LockFile = old_lock ?? fail bpkg.core.AppError { kind: "lock_missing", message: "bloodpkg.lock is missing" }
+    for n in names.clone() {
+        if bpkg.lockfile.find_locked(lock.clone(), n.clone()) is .None {
+            fail bpkg.core.AppError { kind: "not_found", message: "package \"${n}\" is not in bloodpkg.lock" }
+        }
+    }
+    let preferred: Vec<bpkg.lockfile.LockedPackage> = []
+    if names.len() > 0u64 {
+        for p in lock.packages.clone() {
+            if names.contains(p.name.clone()) {
+                continue
+            }
+            preferred.push(p.clone())
+        }
+    }
+    install_resolved(cfg, dir, spec, .Some(lock), preferred)?
+}
+
+// ── add / remove ────────────────────────────────────────────────────────────
+
+fn looks_like_path(raw: str, project_dir: str) -> bool needs { std.sys.Fs } {
+    let t: str = raw.trim().clone()
+    if t.starts_with(".") || t.starts_with("/") || t.starts_with("\\") {
+        return true
+    }
+    if t.len() >= 3u64 && t.byte(1u64) == ':' && (t.byte(2u64) == '/' || t.byte(2u64) == '\\') {
+        return true
+    }
+    if t.contains("\\") {
+        return true
+    }
+    let abs: str = bpkg.core.path_join(project_dir.clone(), t.clone())
+    bpkg.core.fs_is_dir(abs.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(abs, "package.blood"))
+}
+
+fn dependency_from_add_spec(cfg: bpkg.config.Config, project_dir: str, raw: str) -> bpkg.manifest.Dependency needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "dependency spec must not be empty" }
+    }
+    if t.starts_with("path:") {
+        let raw_path: str = t[5u64..t.len()].trim().clone()
+        if raw_path.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "path dependency is empty" }
+        }
+        let abs: str = if bpkg.core.is_abs_path(raw_path.clone()) {
+            bpkg.core.clean_rel(raw_path.clone())
+        } else {
+            bpkg.core.clean_rel(bpkg.core.path_join(project_dir.clone(), raw_path.clone()))
+        }
+        let target: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(abs)?
+        let spec_raw: str = "path:${raw_path}"
+        return bpkg.manifest.make_dependency(target.name.clone(), spec_raw)?
+    }
+    if bpkg.git.is_git_spec(t.clone()) {
+        return bpkg.git.dependency_from_spec(cfg.home.clone(), cfg.offline, t.clone())?
+    }
+    if looks_like_path(t.clone(), project_dir.clone()) {
+        let abs: str = if bpkg.core.is_abs_path(t.clone()) {
+            bpkg.core.clean_rel(t.clone())
+        } else {
+            bpkg.core.clean_rel(bpkg.core.path_join(project_dir.clone(), t.clone()))
+        }
+        let target: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(abs)?
+        let spec_raw: str = "path:${t}"
+        return bpkg.manifest.make_dependency(target.name.clone(), spec_raw)?
+    }
+    let name: str = t.clone()
+    let range: str = ""
+    if bpkg.core.split_last(t.clone(), "@") is .Some(pair) {
+        name = pair.0.trim().clone()
+        range = pair.1.trim().clone()
+    }
+    if !bpkg.core.is_valid_registry_name(name.clone()) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${name}\" (registry names use lowercase letters, digits and underscores)" }
+    }
+    if range.len() == 0u64 {
+        let copts: bpkg.registry.ClientOptions = bpkg.config.client_options(cfg.clone())
+        let info: bpkg.registry.PackageInfo = bpkg.registry.get_package_info(copts, name.clone())?
+        match bpkg.registry.pick_latest(info.versions.clone()) {
+            .Some(meta) => {
+                range = bpkg.versions.default_caret(meta.version.clone())
+            }
+            .None => fail bpkg.core.AppError { kind: "not_found", message: "package \"${name}\" has no published versions" },
+        }
+    } else {
+        let _ = bpkg.versions.parse_constraint(range.clone()) catch {
+            e => fail bpkg.core.AppError { kind: "manifest_error", message: e.message }
+        }
+    }
+    bpkg.manifest.make_dependency(name.clone(), range.clone())?
+}
+
+pub fn add_dependency(cfg: bpkg.config.Config, project_dir: str, raw_spec: str, dev: bool) -> AddResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    let dep: bpkg.manifest.Dependency = dependency_from_add_spec(cfg.clone(), dir.clone(), raw_spec)?
+    if dep.name == spec.name {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package \"${spec.name}\" cannot depend on itself" }
+    }
+    let manifest_file: str = bpkg.manifest.manifest_path(dir.clone())
+    let old_exists: bool = bpkg.core.fs_exists(manifest_file.clone())
+    let old_text: str = if old_exists { bpkg.core.fs_read_text(manifest_file.clone())? } else { "".clone() }
+    let m: bpkg.manifest.Manifest = spec.manifest.clone()
+    let _ = bpkg.manifest.remove_manifest_dep(mut m, dep.name.clone(), false)
+    bpkg.manifest.add_manifest_dep(mut m, dep.clone(), dev)?
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    let result: InstallResult = install_project(cfg.clone(), dir.clone(), false) catch {
+        e => {
+            if old_exists {
+                bpkg.core.fs_write_atomic(manifest_file.clone(), old_text.clone()) catch { _ => () }
+            } else {
+                bpkg.core.fs_remove_file(manifest_file.clone()) catch { _ => () }
+            }
+            fail e
+        }
+    }
+    AddResult { dependency: dep, result }
+}
+
+pub fn remove_dependency(cfg: bpkg.config.Config, project_dir: str, name: str) -> RemoveResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    if !spec.manifest_exists {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "bloodpkg.json not found in ${dir}" }
+    }
+    let dep_opt: Option<bpkg.manifest.Dependency> = bpkg.manifest.find_dep(spec.manifest.dependencies.clone(), name.clone())
+    let dep: bpkg.manifest.Dependency = match dep_opt {
+        .Some(d) => d,
+        .None => match bpkg.manifest.find_dep(spec.manifest.dev_dependencies.clone(), name.clone()) {
+            .Some(d) => d,
+            .None => fail bpkg.core.AppError { kind: "not_found", message: "dependency \"${name}\" is not declared in bloodpkg.json" },
+        },
+    }
+    let manifest_file: str = bpkg.manifest.manifest_path(dir.clone())
+    let old_text: str = bpkg.core.fs_read_text(manifest_file.clone())?
+    let m: bpkg.manifest.Manifest = spec.manifest.clone()
+    let _ = bpkg.manifest.remove_manifest_dep(mut m, name.clone(), false)
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    let result: InstallResult = install_project(cfg.clone(), dir.clone(), false) catch {
+        e => {
+            bpkg.core.fs_write_atomic(manifest_file.clone(), old_text.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    RemoveResult { dependency: dep, result }
+}
+
+// ── verification ────────────────────────────────────────────────────────────
+
+pub fn verify_project(cfg: bpkg.config.Config, project_dir: str) -> Vec<str> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    let issues: Vec<str> = []
+    if !spec.manifest_exists {
+        issues.push("bloodpkg.json is missing (run `bpkg init`)".clone())
+        return issues
+    }
+    let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    if lock_opt is .None {
+        if spec.manifest.dependencies.len() == 0u64 && spec.manifest.dev_dependencies.len() == 0u64 {
+            return issues
+        }
+        issues.push("bloodpkg.lock is missing (run `bpkg install`)".clone())
+        return issues
+    }
+    let lock: bpkg.lockfile.LockFile = lock_opt ?? fail bpkg.core.AppError { kind: "lock_missing", message: "bloodpkg.lock is missing" }
+    let validated: Vec<bpkg.lockfile.LockedPackage> = validate_lock(dir.clone(), spec.clone(), lock.clone()) catch {
+        e => {
+            issues.push(e.message.clone())
+            []
+        }
+    }
+    for p in lock.packages.clone() {
+        let vendor_dir: str = bpkg.core.path_join(dir.clone(), ".bloodpkg/deps/${p.name.clone()}")
+        if !bpkg.core.fs_is_dir(vendor_dir.clone()) || !bpkg.core.fs_exists(bpkg.core.path_join(vendor_dir.clone(), "package.blood")) {
+            issues.push("package ${p.name}@${p.version} is missing from .bloodpkg/deps (run `bpkg install`)".clone())
+        } else {
+            if p.vendor_hash.len() == 0u64 {
+                issues.push("lock entry for ${p.name}@${p.version} has no vendorHash (run `bpkg install`)".clone())
+            } else {
+                let actual: str = bpkg.core.hash_dir(vendor_dir.clone()) catch { _ => "" }
+                if actual != p.vendor_hash {
+                    issues.push("vendored files for ${p.name}@${p.version} were modified (run `bpkg install --frozen`)".clone())
+                }
+            }
+        }
+        if p.source == "registry" {
+            let arch: str = bpkg.store.archive_cache_path(cfg.home.clone(), p.name.clone(), p.version.clone(), p.integrity.clone())
+            if bpkg.core.fs_exists(arch.clone()) {
+                let data: Vec<u8> = bpkg.core.fs_read_bytes(arch.clone()) catch { _ => [] }
+                let actual: str = bpkg.core.hash_bytes(data)
+                if actual != p.integrity {
+                    issues.push("cached archive for ${p.name}@${p.version} is corrupted (run `bpkg cache clean`)".clone())
+                }
+            }
+            let src: str = bpkg.store.source_cache_dir(cfg.home.clone(), p.name.clone(), p.version.clone(), p.integrity.clone())
+            if bpkg.core.fs_is_dir(src.clone()) {
+                let actual: str = bpkg.core.hash_dir(src.clone()) catch { _ => "" }
+                if p.hash.len() > 0u64 && actual != p.hash {
+                    issues.push("cached source for ${p.name}@${p.version} is corrupted (run `bpkg cache clean`)".clone())
+                }
+            }
+        }
+        if p.source == "path" {
+            let abs: str = if bpkg.core.is_abs_path(p.path.clone()) {
+                bpkg.core.clean_rel(p.path.clone())
+            } else {
+                bpkg.core.clean_rel(bpkg.core.path_join(dir.clone(), p.path.clone()))
+            }
+            if !bpkg.core.fs_is_dir(abs.clone()) {
+                issues.push("local path dependency ${p.name} is missing at ${p.path}".clone())
+            } else if p.hash.len() > 0u64 {
+                let actual: str = bpkg.core.hash_dir(abs.clone()) catch { _ => "" }
+                if actual != p.hash {
+                    issues.push("local path dependency ${p.name} changed since install (run `bpkg update`)")
+                }
+            }
+        }
+        if p.source == "git" {
+            let co: str = bpkg.git.checkout_dir(cfg.home.clone(), p.url.clone(), p.commit.clone())
+            if bpkg.core.fs_is_dir(co.clone()) && p.hash.len() > 0u64 {
+                let actual: str = bpkg.core.hash_dir(co.clone()) catch { _ => "" }
+                if actual != p.hash {
+                    issues.push("cached git checkout for ${p.name}@${p.version} is corrupted (run `bpkg cache clean`)".clone())
+                }
+            }
+        }
+    }
+    let synced: bool = bpkg.store.root_package_synced(dir.clone(), spec.manifest.clone()) catch { _ => false }
+    if !synced {
+        issues.push("package.blood is out of sync with bloodpkg.json (run `bpkg install`)".clone())
+    }
+    if lock.packages.len() > 0u64 {
+        let ws: bpkg.store.WorkspaceInfo = bpkg.store.find_workspace(dir.clone())
+        if !bpkg.core.fs_exists(ws.file.clone()) {
+            issues.push("workspace.blood is missing (run `bpkg install`)".clone())
+        } else {
+            let parsed: bpkg.manifest.WorkspaceBlood = bpkg.manifest.load_workspace(ws.file.clone()) catch {
+                e => {
+                    issues.push("workspace.blood is invalid: ${e.message}".clone())
+                    bpkg.manifest.WorkspaceBlood { members: [] }
+                }
+            }
+            if !parsed.members.contains(ws.pattern.clone()) {
+                issues.push("workspace.blood does not include ${ws.pattern} (run `bpkg install`)".clone())
+            }
+        }
+    }
+    issues
+}
+
+// ── outdated / list / tree / why ────────────────────────────────────────────
+
+pub fn outdated_project(cfg: bpkg.config.Config, project_dir: str) -> Vec<OutdatedRow> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    if lock_opt is .None {
+        fail bpkg.core.AppError { kind: "lock_missing", message: "bloodpkg.lock is missing (run `bpkg install` first)" }
+    }
+    let lock: bpkg.lockfile.LockFile = lock_opt ?? fail bpkg.core.AppError { kind: "lock_missing", message: "bloodpkg.lock is missing" }
+    let reqs: Vec<bpkg.resolver.Requirement> = bpkg.resolver.root_requirements(spec.manifest.clone(), dir.clone(), true) catch {
+        e => fail bpkg.core.AppError { kind: e.kind, message: e.message }
+    }
+    let opts: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions { registry: cfg.registry.clone(), offline: cfg.offline, home: cfg.home.clone(), include_dev: true, preferred: [] }
+    let wanted_cands: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve(reqs, opts, spec.name.clone())?
+    let rows: Vec<OutdatedRow> = []
+    for p in lock.packages.clone() {
+        let wanted: str = "".clone()
+        let wanted_commit: str = "".clone()
+        for c in wanted_cands.clone() {
+            if c.name == p.name {
+                wanted = c.version.clone()
+                wanted_commit = c.commit.clone()
+            }
+        }
+        if p.source == "git" {
+            if wanted_commit != p.commit {
+                let short_new: str = if wanted_commit.len() >= 7u64 { wanted_commit[0u64..7u64].clone() } else { wanted_commit.clone() }
+                let short_old: str = if p.commit.len() >= 7u64 { p.commit[0u64..7u64].clone() } else { p.commit.clone() }
+                rows.push(OutdatedRow {
+                    name: p.name.clone(),
+                    current: "${p.version} (${short_old})",
+                    wanted: "${wanted} (${short_new})",
+                    latest: "${wanted} (${short_new})",
+                    dev: p.dev,
+                    source: p.source.clone(),
+                })
+            }
+            continue
+        }
+        let latest: str = wanted.clone()
+        if p.source == "registry" {
+            let copts: bpkg.registry.ClientOptions = bpkg.config.client_options(cfg.clone())
+            let info: bpkg.registry.PackageInfo = bpkg.registry.get_package_info(copts, p.name.clone())?
+            if info.latest.len() > 0u64 {
+                latest = info.latest.clone()
+            } else if bpkg.registry.pick_latest(info.versions.clone()) is .Some(meta) {
+                latest = meta.version.clone()
+            }
+        }
+        if wanted != p.version || latest != p.version {
+            rows.push(OutdatedRow { name: p.name.clone(), current: p.version.clone(), wanted: wanted.clone(), latest: latest.clone(), dev: p.dev, source: p.source.clone() })
+        }
+    }
+    rows
+}
+
+fn try_load_spec(dir: str) -> Option<bpkg.manifest.PackageSpec> needs { std.sys.Fs } {
+    let s: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir) catch { _ => return .None }
+    .Some(s)
+}
+
+pub fn list_packages(project_dir: str) -> Vec<ListRow> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    if lock_opt is .None {
+        return []
+    }
+    let lock: bpkg.lockfile.LockFile = lock_opt ?? fail bpkg.core.AppError { kind: "lock_missing", message: "bloodpkg.lock is missing" }
+    let spec_opt: Option<bpkg.manifest.PackageSpec> = try_load_spec(dir.clone())
+    let rows: Vec<ListRow> = []
+    for p in lock.packages.clone() {
+        let direct: bool = false
+        let prod_direct: bool = false
+        if spec_opt is .Some(s) {
+            if bpkg.manifest.find_dep(s.manifest.dependencies.clone(), p.name.clone()) is .Some(_) {
+                direct = true
+                prod_direct = true
+            }
+            if bpkg.manifest.find_dep(s.manifest.dev_dependencies.clone(), p.name.clone()) is .Some(_) {
+                direct = true
+            }
+        }
+        rows.push(ListRow {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            source: p.source.clone(),
+            dev: p.dev,
+            direct,
+            prod_direct,
+            dependencies: p.dependencies.clone(),
+            registry: p.registry.clone(),
+            path: p.path.clone(),
+        })
+    }
+    rows
+}
+
+fn find_lock_pkg(lock: Option<bpkg.lockfile.LockFile>, name: str) -> Option<bpkg.lockfile.LockedPackage> {
+    match lock {
+        .Some(l) => bpkg.lockfile.find_locked(l.clone(), name.clone()),
+        .None => .None,
+    }
+}
+
+fn build_tree_node(name: str, version: str, spec: str, dev: bool, lock: Option<bpkg.lockfile.LockFile>, stack: Vec<str>, depth: u64) -> TreeNode {
+    let p_opt: Option<bpkg.lockfile.LockedPackage> = find_lock_pkg(lock.clone(), name.clone())
+    let ver: str = version.clone()
+    let deps: Vec<str> = []
+    if p_opt is .Some(p) {
+        if ver.len() == 0u64 || ver == "?" {
+            ver = p.version.clone()
+        }
+        deps = p.dependencies.clone()
+    }
+    if stack.contains(name.clone()) {
+        return TreeNode { name: name.clone(), version: ver.clone(), spec: spec.clone(), dev, cycle: true, children: [] }
+    }
+    if depth >= 64u64 {
+        return TreeNode { name: name.clone(), version: ver.clone(), spec: spec.clone(), dev, cycle: true, children: [] }
+    }
+    let next_stack: Vec<str> = stack.clone()
+    next_stack.push(name.clone())
+    let children: Vec<TreeNode> = []
+    for d in deps {
+        let pv: str = match find_lock_pkg(lock.clone(), d.clone()) {
+            .Some(p) => p.version.clone(),
+            .None => "?".clone(),
+        }
+        children.push(build_tree_node(d.clone(), pv.clone(), "".clone(), false, lock.clone(), next_stack.clone(), depth + 1u64))
+    }
+    TreeNode { name: name.clone(), version: ver.clone(), spec: spec.clone(), dev, cycle: false, children }
+}
+
+pub fn tree_project(project_dir: str) -> TreeNode needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    let children: Vec<TreeNode> = []
+    let stack: Vec<str> = []
+    for d in spec.manifest.dependencies.clone() {
+        let pv: str = match find_lock_pkg(lock_opt.clone(), d.name.clone()) {
+            .Some(p) => p.version.clone(),
+            .None => "?".clone(),
+        }
+        children.push(build_tree_node(d.name.clone(), pv.clone(), d.raw.clone(), false, lock_opt.clone(), stack.clone(), 1u64))
+    }
+    for d in spec.manifest.dev_dependencies.clone() {
+        let pv: str = match find_lock_pkg(lock_opt.clone(), d.name.clone()) {
+            .Some(p) => p.version.clone(),
+            .None => "?".clone(),
+        }
+        children.push(build_tree_node(d.name.clone(), pv.clone(), d.raw.clone(), true, lock_opt.clone(), stack.clone(), 1u64))
+    }
+    TreeNode { name: spec.name.clone(), version: spec.version.clone(), spec: "".clone(), dev: false, cycle: false, children }
+}
+
+fn why_dfs(cur: str, target: str, lock: Option<bpkg.lockfile.LockFile>, path: Vec<str>, stack: Vec<str>, mut out: Vec<Vec<str>>) {
+    if out.len() >= 64u64 {
+        return
+    }
+    if cur == target {
+        out.push(path.clone())
+        return
+    }
+    if stack.contains(cur.clone()) {
+        return
+    }
+    let next_stack: Vec<str> = stack.clone()
+    next_stack.push(cur.clone())
+    if find_lock_pkg(lock.clone(), cur.clone()) is .Some(p) {
+        for d in p.dependencies.clone() {
+            let dv: str = match find_lock_pkg(lock.clone(), d.clone()) {
+                .Some(dp) => dp.version.clone(),
+                .None => "?".clone(),
+            }
+            let next_path: Vec<str> = path.clone()
+            next_path.push("${d.clone()}@${dv.clone()}")
+            why_dfs(d.clone(), target.clone(), lock.clone(), next_path, next_stack.clone(), mut out)
+        }
+    }
+}
+
+pub fn why_project(project_dir: str, target_raw: str) -> WhyResult needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.core.clean_rel(project_dir.clone())
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(dir.clone())?
+    let target: str = target_raw.trim().clone()
+    if bpkg.core.split_once(target.clone(), "@") is .Some(pair) {
+        target = pair.0.clone()
+    }
+    let p_opt: Option<bpkg.lockfile.LockedPackage> = find_lock_pkg(lock_opt.clone(), target.clone())
+    let direct: bool = false
+    let dev: bool = false
+    let dspec: str = "".clone()
+    if bpkg.manifest.find_dep(spec.manifest.dependencies.clone(), target.clone()) is .Some(d) {
+        direct = true
+        dspec = d.raw.clone()
+    } else if bpkg.manifest.find_dep(spec.manifest.dev_dependencies.clone(), target.clone()) is .Some(d) {
+        direct = true
+        dev = true
+        dspec = d.raw.clone()
+    }
+    if p_opt is .None && !direct {
+        return WhyResult { name: target.clone(), found: false, version: "".clone(), direct: false, dev: false, spec: "".clone(), paths: [] }
+    }
+    let version: str = match p_opt.clone() {
+        .Some(p) => p.version.clone(),
+        .None => "?".clone(),
+    }
+    let paths: Vec<Vec<str>> = []
+    let root_label: str = "${spec.name}@${spec.version}"
+    let direct_list: Vec<(str, bool)> = []
+    for d in spec.manifest.dependencies.clone() {
+        direct_list.push((d.name.clone(), false))
+    }
+    for d in spec.manifest.dev_dependencies.clone() {
+        direct_list.push((d.name.clone(), true))
+    }
+    for (dn, _isdev) in direct_list {
+        let dv: str = match find_lock_pkg(lock_opt.clone(), dn.clone()) {
+            .Some(p) => p.version.clone(),
+            .None => "?".clone(),
+        }
+        let start_path: Vec<str> = [root_label.clone(), "${dn.clone()}@${dv.clone()}"]
+        why_dfs(dn.clone(), target.clone(), lock_opt.clone(), start_path, [], mut paths)
+    }
+    WhyResult { name: target.clone(), found: true, version: version.clone(), direct, dev, spec: dspec.clone(), paths: paths.clone() }
+}

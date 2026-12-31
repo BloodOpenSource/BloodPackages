@@ -1,0 +1,203 @@
+namespace bpkg.help
+
+pub fn general_help() -> str {
+    r#"bpkg 1.0.0 - global package manager and registry for blood.lang
+
+Usage:
+  bpkg <command> [options] [args]
+
+Project commands:
+  init [path]                 Create a package in the current directory or path
+  new <name>                  Create a new package directory
+  add <spec>...               Add dependencies and install them (registry, path, or git)
+  remove <name>...            Remove dependencies and reinstall
+  install                     Install dependencies from bloodpkg.json
+  install --frozen            Install exactly from bloodpkg.lock (fail if out of date)
+  update [name]...            Update dependencies within their version constraints
+  outdated                    Show dependencies with newer versions
+  list, ls                    List installed dependencies
+  tree                        Show the dependency tree
+  why <name>                  Show why a package is in the dependency graph
+  verify                      Verify installed files against bloodpkg.lock
+  publish [--dry-run]         Build and upload a package to the registry
+  run [script] [args...]      Run a bloodpkg.json script (or list scripts)
+  exec <command> [args...]    Run a globally installed command
+
+Global commands:
+  install -g <spec>...        Install packages globally (registry or git spec)
+  uninstall -g <name>         Uninstall a global package
+  update -g [name]            Update global packages
+  list -g                     List globally installed packages
+  remove -g <name>            Alias for uninstall -g
+
+Registry and account commands:
+  search <query>              Search the registry
+  info <name>[@version]       Show package metadata
+  login --token TOKEN         Save a registry token (also verifies it)
+  logout                      Remove the saved token for the current registry
+  whoami                      Show the authenticated user
+  yank <name>[@version]       Yank a published version
+  unyank <name>[@version]     Restore a yanked version
+  registry serve              Run the local registry HTTP server
+  registry token              Print the local registry admin token
+  registry path               Print the registry data directory
+
+Other commands:
+  config [list|get|set|path]  Show or change configuration
+  cache [info|list|clean|dir] Inspect or clean the package cache
+  doctor                      Diagnose configuration, registry and project health
+  version                     Print the bpkg version
+  help [command]              Show help
+
+Global options:
+  --registry URL              Registry URL (default http://127.0.0.1:8787)
+  --home DIR                  Package manager home (default ~/.bloodpkg)
+  --token TOKEN               Override the registry token
+  --offline                   Do not use the network
+  --json                      Print machine-readable JSON
+  --no-color                  Disable colored output
+  -h, --help                  Show help
+  -V, --version               Show version
+
+Environment:
+  BPKG_HOME, BPKG_REGISTRY, BPKG_TOKEN, BPKG_OFFLINE, BPKG_NO_COLOR
+
+Examples:
+  bpkg new hello --bin
+  cd hello && bpkg add demo
+  bpkg registry serve
+  bpkg login --token TOKEN
+  bpkg publish
+  bpkg install -g hello
+  hello
+"#.clone()
+}
+
+pub fn command_help(cmd: str) -> str {
+    if cmd == "init" {
+        return r#"bpkg init [path] [--name NAME] [--lib|--bin]
+
+Creates package.blood, bloodpkg.json, starter source/tests, README.md and
+.gitignore in the current directory (or path). Default template is a library;
+use --bin for an executable with a main entry point.
+"#.clone()
+    }
+    if cmd == "new" {
+        return r#"bpkg new <name> [--name PACKAGE_NAME] [--lib|--bin]
+
+Creates a new package directory named <name>. The package name must be a valid
+registry name (lowercase letters, digits and underscores). Default template is
+a library; use --bin for an executable package.
+"#.clone()
+    }
+    if cmd == "add" {
+        return r#"bpkg add [--dev] <spec>...
+
+Adds dependencies to bloodpkg.json and installs them. Specs may be:
+  name                  latest version, recorded as ^<version>
+  name@<range>          registry constraint (e.g. demo@^1.2.0, demo@latest)
+  path:<dir> or ./dir   local path dependency
+  git:<url>[#ref]       git repository (branch, tag, commit, or HEAD)
+  github:owner/repo@ref GitHub shorthand expanded to git:https://...
+  name@git:<url>[#ref]  git repository with an explicit expected package name
+
+Git dependencies are cached under <home>/cache/git and locked by commit.
+"#.clone()
+    }
+    if cmd == "remove" {
+        return "bpkg remove <name>...\n\nRemoves dependencies from bloodpkg.json and reinstalls the remaining graph.\n".clone()
+    }
+    if cmd == "uninstall" {
+        return "bpkg uninstall [-g|--global] <name>...\n\nWithout -g removes a project dependency (alias for remove). With -g removes a\nglobally installed package and its command shims.\n".clone()
+    }
+    if cmd == "install" {
+        return r#"bpkg install [--frozen] [-g|--global] [spec...]
+
+Without -g installs project dependencies into .bloodpkg/deps, updates
+package.blood and workspace.blood, and writes bloodpkg.lock. --frozen requires
+the lockfile to match bloodpkg.json and installs exactly those versions.
+With -g resolves and installs packages globally under ~/.bloodpkg/global and
+creates command shims in ~/.bloodpkg/bin. Global specs may be registry names
+(name or name@range) or git specs (git:<url>[#ref], github:owner/repo@ref,
+a bare URL, or name@git:<url>[#ref]). Use --force to reinstall.
+"#.clone()
+    }
+    if cmd == "update" {
+        return "bpkg update [-g|--global] [name]...\n\nUpdates project dependencies (or all with no names) within bloodpkg.json\nconstraints, ignoring the lock for the named packages. With -g updates global\npackages to the latest registry version or latest git commit for branch/tag refs.\n".clone()
+    }
+    if cmd == "outdated" {
+        return "bpkg outdated\n\nShows locked packages with a newer wanted or latest version available in\nthe registry.\n".clone()
+    }
+    if cmd == "list" || cmd == "ls" {
+        return "bpkg list [-g|--global]\n\nLists installed project dependencies from bloodpkg.lock, or globally\ninstalled packages with -g.\n".clone()
+    }
+    if cmd == "tree" {
+        return "bpkg tree\n\nPrints the dependency tree from bloodpkg.json and bloodpkg.lock.\n".clone()
+    }
+    if cmd == "why" {
+        return "bpkg why <name>\n\nShows dependency paths from the project to the named package.\n".clone()
+    }
+    if cmd == "verify" {
+        return "bpkg verify\n\nVerifies vendored package hashes, cached archives, lockfile freshness\nand package.blood/workspace.blood synchronization. Exits non-zero on issues.\n".clone()
+    }
+    if cmd == "publish" {
+        return "bpkg publish [--dry-run]\n\nValidates the current package, builds a deterministic ZIP archive and uploads\nit to the registry. Requires login (or --token). --dry-run prints the\narchive integrity and size without uploading.\n".clone()
+    }
+    if cmd == "run" {
+        return "bpkg run [script] [args...]\n\nRuns a script from bloodpkg.json in the project directory via the system\nshell, passing any extra arguments. With no script, lists available scripts.\n".clone()
+    }
+    if cmd == "exec" {
+        return "bpkg exec <command> [args...]\n\nRuns a globally installed package command, forwarding all arguments.\n".clone()
+    }
+    if cmd == "search" {
+        return "bpkg search <query> [--limit N]\n\nSearches the registry by name, description and keywords.\n".clone()
+    }
+    if cmd == "info" {
+        return "bpkg info <name>[@version]\n\nShows registry package metadata. Offline mode uses cached metadata when\navailable.\n".clone()
+    }
+    if cmd == "login" {
+        return "bpkg login --token TOKEN [--registry URL]\n\nVerifies TOKEN against the registry, stores it in credentials.json, and sets\nthe configured registry. The token can also be supplied via BPKG_TOKEN.\n".clone()
+    }
+    if cmd == "logout" {
+        return "bpkg logout [--registry URL]\n\nRemoves the saved token for the current registry.\n".clone()
+    }
+    if cmd == "whoami" {
+        return "bpkg whoami [--registry URL]\n\nShows the authenticated registry user for the current token.\n".clone()
+    }
+    if cmd == "yank" || cmd == "unyank" {
+        return "bpkg yank <name>[@version]\nbpkg unyank <name>[@version]\n\nMarks a published version as yanked (or restores it). Without a version the\ncurrent latest version is used. Requires authentication.\n".clone()
+    }
+    if cmd == "config" {
+        return r#"bpkg config [list|get <key>|set <key> <value>|path [what]]
+
+Keys: registry (URL), offline (true/false). Other path values: home, config,
+credentials, cache, global. Use login/logout to manage tokens.
+"#.clone()
+    }
+    if cmd == "cache" {
+        return r#"bpkg cache [info|list|clean|dir] [--all|--archives|--src|--meta|--tmp|--git]
+
+Inspect or clean the cache under <home>/cache (archives, extracted sources,
+metadata, temporary files, git mirrors and checkouts).
+"#.clone()
+    }
+    if cmd == "registry" {
+        return r#"bpkg registry serve [--data DIR] [--host HOST] [--port PORT] [--token TOKEN]
+bpkg registry token [--data DIR]
+bpkg registry path [--data DIR]
+
+Runs the local BloodPackages registry HTTP server (default 127.0.0.1:8787,
+data under <home>/registry). The admin token is persisted to <data>/admin.token.
+"#.clone()
+    }
+    if cmd == "doctor" {
+        return "bpkg doctor\n\nChecks configuration, registry reachability, credentials, cache, global state,\nthe Blood compiler on PATH, and the current project's lock/vendor health.\n".clone()
+    }
+    if cmd == "version" {
+        return "bpkg version\n\nPrints the bpkg version.\n".clone()
+    }
+    if cmd == "help" {
+        return "bpkg help [command]\n\nShows general help or help for one command.\n".clone()
+    }
+    "".clone()
+}

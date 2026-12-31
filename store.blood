@@ -1,0 +1,447 @@
+namespace bpkg.store
+
+pub struct WorkspaceInfo {
+    pub root: str,
+    pub rel: str,
+    pub file: str,
+    pub pattern: str,
+}
+
+pub fn archive_cache_path(home: str, name: str, version: str, integrity: str) -> str {
+    let hex: str = if integrity.len() > 7u64 { integrity[7u64..integrity.len()].clone() } else { integrity.clone() }
+    bpkg.core.path_join(bpkg.core.path_join(bpkg.core.path_join(home.clone(), "cache/archives/${name}"), version.clone()), "${hex}.zip")
+}
+
+pub fn source_cache_dir(home: str, name: str, version: str, integrity: str) -> str {
+    let hex: str = if integrity.len() > 7u64 { integrity[7u64..integrity.len()].clone() } else { integrity.clone() }
+    bpkg.core.path_join(bpkg.core.path_join(bpkg.core.path_join(home.clone(), "cache/src/${name}"), version.clone()), hex)
+}
+
+fn cache_tmp_dir(home: str, label: str) -> str needs { std.sys.Random } {
+    bpkg.core.path_join(home.clone(), "cache/tmp/${label}-${bpkg.core.random_hex(6)}")
+}
+
+fn is_test_file(name: str) -> bool {
+    name == "tests.blood" || name.ends_with("_tests.blood") || name.ends_with("_spec.blood")
+}
+
+/// Removes test files from a copied package so dependency workspaces do not
+/// compile tests that may reference stripped dev dependencies.
+pub fn strip_test_files(root: str) needs { std.sys.Fs } {
+    let entries = bpkg.core.fs_list(root.clone()) catch { _ => return }
+    for e in entries {
+        let path: str = bpkg.core.path_join(root.clone(), e.name.clone())
+        match e.kind {
+            .Dir => {
+                if !bpkg.core.skip_copy_dir(e.name.clone()) {
+                    strip_test_files(path)
+                }
+            }
+            .File => {
+                if is_test_file(e.name.clone()) {
+                    bpkg.core.fs_remove_file(path) catch { _ => () }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn remove_entry_file(root: str, rel: str) needs { std.sys.Fs } {
+    let cleaned: str = bpkg.core.clean_rel(rel.clone())
+    if cleaned == "." || cleaned == ".." || cleaned.starts_with("../") || cleaned == "lib.blood" || cleaned == "package.blood" {
+        return
+    }
+    let path: str = bpkg.core.path_join(root.clone(), cleaned.clone())
+    if bpkg.core.fs_exists(path.clone()) {
+        bpkg.core.fs_remove_file(path) catch { _ => () }
+    }
+}
+
+fn has_blood_source(root: str) -> bool needs { std.sys.Fs } {
+    let entries = bpkg.core.fs_list(root.clone()) catch { _ => return false }
+    for e in entries {
+        let path: str = bpkg.core.path_join(root.clone(), e.name.clone())
+        match e.kind {
+            .Dir => {
+                if !bpkg.core.skip_copy_dir(e.name.clone()) && has_blood_source(path) {
+                    return true
+                }
+            }
+            .File => {
+                if e.name.ends_with(".blood") && e.name != "package.blood" && e.name != "workspace.blood" {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn namespace_ident(name: str) -> str {
+    let out: str = ""
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if ok {
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_byte(mut out, '_')
+        }
+    }
+    if out.len() == 0u64 {
+        return "pkg".clone()
+    }
+    let c0: u8 = out.byte(0u64)
+    let is_alpha: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !is_alpha {
+        out = "pkg_${out}".clone()
+    }
+    out
+}
+
+fn ensure_placeholder_source(root: str, name: str) needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    if has_blood_source(root.clone()) {
+        return
+    }
+    let ns: str = namespace_ident(name.clone())
+    let src: str = "namespace ${ns}\n\npub const _BPKG_PLACEHOLDER: u8 = 0u8\n"
+    bpkg.core.fs_write_text(bpkg.core.path_join(root.clone(), "lib.blood"), src)?
+}
+
+/// Removes executable entry files from a vendored dependency copy.
+pub fn strip_entry_files(root: str, entry: str, bins: Vec<bpkg.manifest.BinEntry>) needs { std.sys.Fs } {
+    if entry.len() > 0u64 {
+        if entry == "main.blood" {
+            remove_entry_file(root.clone(), "main.blood".clone())
+        } else if entry.ends_with(".blood") {
+            remove_entry_file(root.clone(), entry.clone())
+        } else {
+            // Symbol entries conventionally live in main.blood.
+            remove_entry_file(root.clone(), "main.blood".clone())
+        }
+    }
+    for b in bins.clone() {
+        if b.entry.ends_with(".blood") {
+            remove_entry_file(root.clone(), b.entry.clone())
+        }
+    }
+    if entry.len() > 0u64 || bins.len() > 0u64 {
+        remove_entry_file(root.clone(), "main.blood".clone())
+    }
+}
+
+fn extract_to_cache(home: str, archive: str, dest: str) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let data: Vec<u8> = bpkg.core.fs_read_bytes(archive.clone())?
+    let tmp: str = cache_tmp_dir(home.clone(), "extract")
+    bpkg.core.fs_remove_tree(tmp.clone())?
+    bpkg.archive.extract_zip(data, tmp.clone())?
+    bpkg.core.fs_remove_tree(dest.clone())?
+    let parent: str = bpkg.core.path_dirname(dest.clone()) ?? "."
+    bpkg.core.fs_make_dir_all(parent)?
+    bpkg.core.fs_rename(tmp.clone(), dest.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp.clone()) catch { _ => () }
+            fail e
+        }
+    }
+}
+
+/// Returns a local directory containing the package source for a candidate,
+/// downloading/extracting registry packages into the cache when needed.
+pub fn ensure_package_source(cfg: bpkg.config.Config, c: bpkg.resolver.Candidate) -> str needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    if c.source == "path" {
+        let dir: str = bpkg.core.clean_rel(c.path.clone())
+        if !bpkg.core.fs_is_dir(dir.clone()) {
+            fail bpkg.core.AppError { kind: "not_found", message: "path dependency ${c.name} directory not found: ${dir}" }
+        }
+        if !bpkg.core.fs_exists(bpkg.core.path_join(dir.clone(), "package.blood")) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "path dependency ${c.name} at ${dir} has no package.blood" }
+        }
+        return dir
+    }
+    if c.source == "git" {
+        if c.commit.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "git dependency ${c.name} has no locked commit" }
+        }
+        let dir: str = bpkg.git.ensure_checkout(cfg.home.clone(), c.url.clone(), c.commit.clone(), cfg.offline)?
+        return dir
+    }
+    if c.source != "registry" {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "unknown dependency source \"${c.source}\" for ${c.name}" }
+    }
+    if !bpkg.core.is_valid_integrity(c.integrity.clone()) {
+        fail bpkg.core.AppError { kind: "integrity_error", message: "missing or invalid integrity for ${c.name}@${c.version}" }
+    }
+    let src: str = source_cache_dir(cfg.home.clone(), c.name.clone(), c.version.clone(), c.integrity.clone())
+    if bpkg.core.fs_is_dir(src.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(src.clone(), "package.blood")) {
+        return src
+    }
+    let archive: str = archive_cache_path(cfg.home.clone(), c.name.clone(), c.version.clone(), c.integrity.clone())
+    if bpkg.core.fs_exists(archive.clone()) {
+        let cached: Vec<u8> = bpkg.core.fs_read_bytes(archive.clone()) catch { _ => [] }
+        let actual: str = bpkg.core.hash_bytes(cached)
+        if actual == c.integrity {
+            extract_to_cache(cfg.home.clone(), archive.clone(), src.clone())?
+            return src
+        }
+        bpkg.core.fs_remove_file(archive.clone()) catch { _ => () }
+    }
+    if cfg.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "${c.name}@${c.version} is not cached; run this command online first" }
+    }
+    let reg: str = if c.registry.len() > 0u64 { c.registry.clone() } else { cfg.registry.clone() }
+    let tok: str = if bpkg.core.lower_ascii(reg.clone()) == bpkg.core.lower_ascii(cfg.registry.clone()) {
+        cfg.token.clone()
+    } else {
+        bpkg.config.load_token(cfg.home.clone(), reg.clone())?
+    }
+    let copts: bpkg.registry.ClientOptions = bpkg.registry.ClientOptions { registry: reg, token: tok, offline: false, home: cfg.home.clone() }
+    let bytes: Vec<u8> = bpkg.registry.download_archive(copts, c.name.clone(), c.version.clone(), c.integrity.clone())?
+    bpkg.core.fs_write_bytes_atomic(archive.clone(), bytes.clone())?
+    extract_to_cache(cfg.home.clone(), archive, src.clone())?
+    src
+}
+
+pub fn dependency_names(deps: Vec<bpkg.manifest.Dependency>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in deps {
+        if !out.contains(d.name.clone()) {
+            out.push(d.name.clone())
+        }
+    }
+    // insertion sort
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: str = out[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && out[j.to_u64()] > cur {
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        out[at.to_u64()] = cur
+        i += 1u64
+    }
+    out
+}
+
+fn sort_str_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = items.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: str = out[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && out[j.to_u64()] > cur {
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        out[at.to_u64()] = cur
+        i += 1u64
+    }
+    out
+}
+
+/// Copies a candidate's source into <project>/.bloodpkg/deps/<name>, rewrites
+/// its package.blood to reference siblings, and returns its lock entry.
+pub fn vendor_candidate(cfg: bpkg.config.Config, project_dir: str, c: bpkg.resolver.Candidate) -> bpkg.lockfile.LockedPackage needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let source_dir: str = ensure_package_source(cfg.clone(), c.clone())?
+    let source_hash: str = bpkg.core.hash_dir(source_dir.clone())?
+    let vendor_root: str = bpkg.core.path_join(project_dir.clone(), ".bloodpkg/deps")
+    let vendor_dir: str = bpkg.core.path_join(vendor_root.clone(), c.name.clone())
+    let tmp_dir: str = bpkg.core.path_join(bpkg.core.path_join(project_dir.clone(), ".bloodpkg/tmp"), "${c.name.clone()}-${bpkg.core.random_hex(6)}")
+    bpkg.core.fs_remove_tree(tmp_dir.clone())?
+    bpkg.core.fs_copy_tree(source_dir.clone(), tmp_dir.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    let pb_path: str = bpkg.core.path_join(tmp_dir.clone(), "package.blood")
+    if !bpkg.core.fs_exists(pb_path.clone()) {
+        bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package ${c.name}@${c.version} has no package.blood" }
+    }
+    // A vendored package must not carry its own workspace file.
+    let ws_extra: str = bpkg.core.path_join(tmp_dir.clone(), "workspace.blood")
+    if bpkg.core.fs_exists(ws_extra.clone()) {
+        bpkg.core.fs_remove_file(ws_extra.clone()) catch { _ => () }
+    }
+    let spec_res: Result<bpkg.manifest.PackageSpec, bpkg.core.AppError> = try bpkg.manifest.load_package_spec(source_dir.clone())
+    let entry_eff: str = c.entry.clone()
+    let bins_eff: Vec<bpkg.manifest.BinEntry> = c.bin.clone()
+    match spec_res {
+        .Ok(sp) => {
+            if entry_eff.len() == 0u64 {
+                entry_eff = sp.entry.clone()
+            }
+            if bins_eff.len() == 0u64 {
+                bins_eff = sp.bin.clone()
+            }
+        }
+        .Err(_) => {}
+    }
+    strip_test_files(tmp_dir.clone())
+    strip_entry_files(tmp_dir.clone(), entry_eff.clone(), bins_eff.clone())
+    ensure_placeholder_source(tmp_dir.clone(), c.name.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    let src: str = bpkg.core.fs_read_text(pb_path.clone())?
+    let dep_names: Vec<str> = dependency_names(c.dependencies.clone())
+    let rewritten: str = bpkg.manifest.rewrite_vendored_deps(src, dep_names) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    let final_src: str = rewritten.clone()
+    if entry_eff.len() > 0u64 || bins_eff.len() > 0u64 {
+        final_src = bpkg.manifest.strip_package_entry(rewritten) catch {
+            e => {
+                bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+                fail e
+            }
+        }
+    }
+    bpkg.core.fs_write_text(pb_path.clone(), final_src)?
+    bpkg.core.fs_remove_tree(vendor_dir.clone())?
+    bpkg.core.fs_make_dir_all(vendor_root.clone())?
+    bpkg.core.fs_rename(tmp_dir.clone(), vendor_dir.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    let vendor_hash: str = bpkg.core.hash_dir(vendor_dir.clone())?
+    let rel_path: str = if c.source == "path" {
+        bpkg.core.path_rel(bpkg.core.clean_rel(project_dir.clone()), bpkg.core.clean_rel(c.path.clone()))
+    } else {
+        "".clone()
+    }
+    let locked: bpkg.lockfile.LockedPackage = bpkg.lockfile.LockedPackage {
+        name: c.name.clone(),
+        version: c.version.clone(),
+        source: c.source.clone(),
+        registry: c.registry.clone(),
+        url: c.url.clone(),
+        git_ref: c.git_ref.clone(),
+        commit: c.commit.clone(),
+        path: rel_path,
+        integrity: c.integrity.clone(),
+        hash: source_hash,
+        vendor_hash,
+        dependencies: sort_str_vec(dependency_names(c.dependencies.clone())),
+        dev: c.dev,
+    }
+    locked
+}
+
+/// Removes vendored packages that are no longer part of the resolution.
+pub fn prune_vendored_deps(project_dir: str, keep_names: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let deps_root: str = bpkg.core.path_join(project_dir.clone(), ".bloodpkg/deps")
+    let removed: Vec<str> = []
+    if !bpkg.core.fs_is_dir(deps_root.clone()) {
+        return removed
+    }
+    for e in bpkg.core.fs_list(deps_root.clone())? {
+        if !keep_names.contains(e.name.clone()) {
+            bpkg.core.fs_remove_tree(bpkg.core.path_join(deps_root.clone(), e.name.clone()))?
+            removed.push(e.name.clone())
+        }
+    }
+    sort_str_vec(removed)
+}
+
+pub fn cleanup_tmp(project_dir: str) needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let tmp: str = bpkg.core.path_join(project_dir.clone(), ".bloodpkg/tmp")
+    if bpkg.core.fs_exists(tmp.clone()) {
+        bpkg.core.fs_remove_tree(tmp.clone())?
+    }
+}
+
+/// Copies a package root source (registry or path) into dest, excluding
+/// vendor/lock/build artifacts. dest should not exist yet or be empty.
+pub fn copy_root_source(cfg: bpkg.config.Config, c: bpkg.resolver.Candidate, dest: str) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let source_dir: str = ensure_package_source(cfg.clone(), c.clone())?
+    bpkg.core.fs_remove_tree(dest.clone())?
+    bpkg.core.fs_copy_tree(source_dir.clone(), dest.clone())?
+    let ws: str = bpkg.core.path_join(dest.clone(), "workspace.blood")
+    if bpkg.core.fs_exists(ws.clone()) {
+        bpkg.core.fs_remove_file(ws.clone()) catch { _ => () }
+    }
+    let lockf: str = bpkg.lockfile.lock_path(dest.clone())
+    if bpkg.core.fs_exists(lockf.clone()) {
+        bpkg.core.fs_remove_file(lockf.clone()) catch { _ => () }
+    }
+    strip_test_files(dest.clone())
+}
+
+/// Finds the workspace root for a project directory, or the project itself.
+pub fn find_workspace(project_dir: str) -> WorkspaceInfo needs { std.sys.Fs } {
+    let proj: str = bpkg.core.clean_rel(project_dir.clone())
+    let cur: str = proj.clone()
+    while true {
+        let ws_file: str = bpkg.core.path_join(cur.clone(), "workspace.blood")
+        if bpkg.core.fs_exists(ws_file.clone()) {
+            let rel: str = bpkg.core.path_rel(cur.clone(), proj.clone())
+            return WorkspaceInfo { root: cur.clone(), rel: rel.clone(), file: ws_file, pattern: bpkg.manifest.workspace_member_pattern(rel) }
+        }
+        match bpkg.core.path_dirname(cur.clone()) {
+            .Some(parent) => {
+                if parent == cur || parent == "." || parent == "/" {
+                    break
+                }
+                cur = parent
+            }
+            .None => break,
+        }
+    }
+    let pattern: str = bpkg.manifest.workspace_member_pattern(".".clone())
+    WorkspaceInfo { root: proj.clone(), rel: ".".clone(), file: bpkg.core.path_join(proj.clone(), "workspace.blood"), pattern }
+}
+
+pub fn ensure_project_workspace(project_dir: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let info: WorkspaceInfo = find_workspace(project_dir.clone())
+    let members: Vec<str> = if info.root == bpkg.core.clean_rel(project_dir.clone()) { ["."] } else { [] }
+    bpkg.manifest.ensure_workspace_file(info.file.clone(), members, info.pattern.clone())?
+}
+
+/// Returns true when the project's package.blood lists the manifest's direct
+/// dependencies as managed vendor paths.
+pub fn root_package_synced(project_dir: str, m: bpkg.manifest.Manifest) -> bool needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let pb_path: str = bpkg.core.path_join(project_dir.clone(), "package.blood")
+    if !bpkg.core.fs_exists(pb_path.clone()) {
+        return false
+    }
+    let bp: bpkg.manifest.PackageBlood = bpkg.manifest.load_blood_package(pb_path.clone())?
+    for d in m.dependencies.clone() {
+        let found: bool = false
+        for bd in bp.deps.clone() {
+            if bd.name == d.name && bd.source_kind == "path" && bpkg.core.clean_rel(bd.path.clone()) == bpkg.core.clean_rel(".bloodpkg/deps/${d.name}") {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    for d in m.dev_dependencies.clone() {
+        let found: bool = false
+        for bd in bp.test_deps.clone() {
+            if bd.name == d.name && bd.source_kind == "path" && bpkg.core.clean_rel(bd.path.clone()) == bpkg.core.clean_rel(".bloodpkg/deps/${d.name}") {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}

@@ -1,0 +1,278 @@
+namespace bpkg.registry
+
+pub struct ClientOptions {
+    pub registry: str,
+    pub token: str,
+    pub offline: bool,
+    pub home: str,
+}
+
+pub struct HttpReply {
+    pub status: u16,
+    pub body: str,
+    pub bytes: Vec<u8>,
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10u8)
+    }
+    .None
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let unreserved: bool = bpkg.core.is_alpha_byte(b) || bpkg.core.is_digit_byte(b) || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b.to_u64() >> 4u64) & 15u64))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() & 15u64))
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < s.len() {
+            let hi = hex_val(s.byte(i + 1u64))
+            let lo = hex_val(s.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4u8) | l)
+                i += 3u64
+                continue
+            }
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn normalize_registry_url(raw: str) -> str fails { bpkg.core.AppError } {
+    let t: str = raw.trim()
+    while t.ends_with("/") {
+        t = t[0..t.len() - 1u64].clone()
+    }
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
+        fail bpkg.core.AppError { kind: "config_error", message: "invalid registry URL \"${raw}\" (expected http:// or https://)" }
+    }
+    let scheme: str = if t.starts_with("https://") { "https://" } else { "http://" }
+    let host: str = t[scheme.len()..t.len()].clone()
+    if host.len() == 0u64 || host.starts_with("/") {
+        fail bpkg.core.AppError { kind: "config_error", message: "invalid registry URL \"${raw}\": missing host" }
+    }
+    for i in 0u64..host.len() {
+        if bpkg.core.is_space_byte(host.byte(i)) {
+            fail bpkg.core.AppError { kind: "config_error", message: "invalid registry URL \"${raw}\": contains whitespace" }
+        }
+    }
+    t
+}
+
+fn api_error_message(body: str) -> str {
+    let v = bpkg.core.parse_json(body.clone()) catch { _ => return body.trim().clone() }
+    if bpkg.core.jfield(v, "error") is .Some(errv) {
+        let msg: str = bpkg.core.jstr(errv.clone(), "message")
+        if msg.len() > 0u64 {
+            return msg
+        }
+    }
+    let trimmed: str = body.trim().clone()
+    if trimmed.len() == 0u64 {
+        return "request failed".clone()
+    }
+    trimmed
+}
+
+fn status_error(status: u16, body: str, context: str) -> bpkg.core.AppError {
+    let msg: str = "${context}: ${api_error_message(body)}"
+    if status == 401u16 || status == 403u16 {
+        return bpkg.core.app_error("auth_error", "${msg} (run `bpkg login --registry URL --token TOKEN`)")
+    }
+    if status == 404u16 {
+        return bpkg.core.app_error("not_found", msg)
+    }
+    if status == 409u16 {
+        return bpkg.core.app_error("already_exists", msg)
+    }
+    if status == 400u16 || status == 422u16 {
+        return bpkg.core.app_error("manifest_error", msg)
+    }
+    bpkg.core.app_error("network_error", "${msg} (HTTP ${status})")
+}
+
+pub fn http_call(opts: ClientOptions, method: str, path: str, body: Option<str>, token: str) -> HttpReply needs { http.Client } fails { bpkg.core.AppError } {
+    let url: str = "${opts.registry}${path}"
+    let req = http.ClientRequest.get(url.clone())
+    if method == "POST" {
+        req = http.ClientRequest.post(url.clone())
+    } else if method == "PUT" {
+        req = http.ClientRequest.put(url.clone())
+    } else if method == "DELETE" {
+        req = http.ClientRequest.delete(url.clone())
+    }
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: 60_000u64, total_ms: 180_000u64, idle_ms: 60_000u64 })
+    req = req.with_max_response_bytes(64u64 * 1024u64 * 1024u64)
+    if token.len() > 0u64 {
+        req = req.with_bearer(token.clone()) catch { _ => fail bpkg.core.AppError { kind: "auth_error", message: "invalid bearer token" } }
+    }
+    if body is .Some(text) {
+        req = req.with_json_body(text.clone())
+    }
+    let resp = http.Client.execute(req) catch {
+        _ => fail bpkg.core.AppError { kind: "network_error", message: "cannot reach registry at ${opts.registry} (is `bpkg registry serve` running?)" }
+    }
+    let status: u16 = resp.status
+    let text: str = resp.text() catch { _ => "" }
+    let raw: Vec<u8> = resp.bytes().to_vec()
+    HttpReply { status, body: text, bytes: raw }
+}
+
+pub fn registry_health(opts: ClientOptions) -> bool needs { http.Client } {
+    if opts.offline {
+        return false
+    }
+    let reply = http_call(opts, "GET", "/api/v1/health", .None, "") catch { _ => return false }
+    reply.status == 200u16
+}
+
+pub fn whoami(opts: ClientOptions) -> str needs { http.Client } fails { bpkg.core.AppError } {
+    if opts.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "whoami requires network access" }
+    }
+    if opts.token.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "auth_error", message: "not logged in to ${opts.registry} (run `bpkg login --registry URL --token TOKEN`)" }
+    }
+    let reply = http_call(opts.clone(), "GET", "/api/v1/users/me", .None, opts.token)?
+    if reply.status != 200u16 {
+        fail status_error(reply.status, reply.body, "authentication failed")
+    }
+    let v = bpkg.core.parse_json(reply.body)?
+    bpkg.core.jstr(v, "user")
+}
+
+fn meta_cache_path(opts: ClientOptions, name: str) -> str {
+    let h: str = bpkg.core.hash_text("${opts.registry}/${name}")
+    let hex: str = h[7u64..h.len()].clone()
+    bpkg.core.path_join(opts.home.clone(), "cache/meta/${hex}.json")
+}
+
+fn cache_package_info(opts: ClientOptions, name: str, json_text: str) needs { std.sys.Fs, std.sys.Random } {
+    let path: str = meta_cache_path(opts, name)
+    let _ = bpkg.core.fs_write_atomic(path, json_text) catch { _ => () }
+}
+
+fn read_cached_package_info(opts: ClientOptions, name: str) -> Option<PackageInfo> needs { std.sys.Fs } {
+    let path: str = meta_cache_path(opts, name)
+    if !bpkg.core.fs_exists(path) {
+        return .None
+    }
+    let text: str = bpkg.core.fs_read_text(path) catch { _ => return .None }
+    let v = bpkg.core.parse_json(text) catch { _ => return .None }
+    let info = parse_package_info(v) catch { _ => return .None }
+    .Some(info)
+}
+
+pub fn get_package_info(opts: ClientOptions, name: str) -> PackageInfo needs { http.Client, std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    if !bpkg.core.is_valid_registry_name(name) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${name}\"" }
+    }
+    if opts.offline {
+        if read_cached_package_info(opts.clone(), name.clone()) is .Some(info) {
+            return info
+        }
+        fail bpkg.core.AppError { kind: "offline", message: "metadata for ${name} is not cached; run this command online first" }
+    }
+    let reply = http_call(opts.clone(), "GET", "/api/v1/packages/${name}", .None, opts.token.clone())?
+    if reply.status != 200u16 {
+        fail status_error(reply.status, reply.body, "cannot fetch ${name}")
+    }
+    let v = bpkg.core.parse_json(reply.body.clone())?
+    let info = parse_package_info(v)?
+    cache_package_info(opts, name, reply.body)
+    info
+}
+
+pub fn search_packages(opts: ClientOptions, query: str, limit: u64) -> SearchResult needs { http.Client } fails { bpkg.core.AppError } {
+    if opts.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "search requires network access" }
+    }
+    let lim: u64 = if limit == 0u64 { 20u64 } else { limit }
+    let path: str = "/api/v1/packages?q=${url_encode(query)}&limit=${lim}"
+    let reply = http_call(opts.clone(), "GET", path, .None, opts.token.clone())?
+    if reply.status != 200u16 {
+        fail status_error(reply.status, reply.body, "search failed")
+    }
+    let v = bpkg.core.parse_json(reply.body)?
+    parse_search_result(v)?
+}
+
+pub fn download_archive(opts: ClientOptions, name: str, version: str, expected_integrity: str) -> Vec<u8> needs { http.Client } fails { bpkg.core.AppError } {
+    if opts.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "${name}@${version} is not in the local cache and --offline is set" }
+    }
+    let reply = http_call(opts.clone(), "GET", "/api/v1/packages/${name}/${version}/download", .None, opts.token.clone())?
+    if reply.status != 200u16 {
+        fail status_error(reply.status, reply.body, "cannot download ${name}@${version}")
+    }
+    if expected_integrity.len() > 0u64 {
+        let actual: str = bpkg.core.hash_bytes(reply.bytes)
+        if actual != expected_integrity {
+            fail bpkg.core.AppError { kind: "integrity_error", message: "integrity mismatch for ${name}@${version}: expected ${expected_integrity}, got ${actual}" }
+        }
+    }
+    reply.bytes
+}
+
+pub fn publish_archive(opts: ClientOptions, name: str, version: str, archive_bytes: [u8]) -> VersionMeta needs { http.Client } fails { bpkg.core.AppError } {
+    if opts.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "publish requires network access" }
+    }
+    if opts.token.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "auth_error", message: "not logged in to ${opts.registry} (run `bpkg login --registry URL --token TOKEN`)" }
+    }
+    let b64: str = std.enc.base64_str(archive_bytes, .Standard)
+    let body: str = "{\"archive\": ${bpkg.core.json_quote(b64)}}"
+    let reply = http_call(opts.clone(), "PUT", "/api/v1/packages/${name}/${version}", .Some(body), opts.token.clone())?
+    if reply.status != 201u16 && reply.status != 200u16 {
+        fail status_error(reply.status, reply.body, "cannot publish ${name}@${version}")
+    }
+    let v = bpkg.core.parse_json(reply.body)?
+    parse_version_meta(v)?
+}
+
+pub fn set_yanked(opts: ClientOptions, name: str, version: str, yanked: bool) -> VersionMeta needs { http.Client } fails { bpkg.core.AppError } {
+    if opts.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "yank requires network access" }
+    }
+    if opts.token.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "auth_error", message: "not logged in to ${opts.registry} (run `bpkg login --registry URL --token TOKEN`)" }
+    }
+    let method: str = if yanked { "POST" } else { "DELETE" }
+    let reply = http_call(opts.clone(), method, "/api/v1/packages/${name}/${version}/yank", .None, opts.token.clone())?
+    if reply.status != 200u16 {
+        fail status_error(reply.status, reply.body, "cannot update yank state for ${name}@${version}")
+    }
+    let v = bpkg.core.parse_json(reply.body)?
+    parse_version_meta(v)?
+}

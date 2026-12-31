@@ -1,0 +1,127 @@
+namespace bpkg.manifest
+
+test "manifest dependency specs" {
+    let d = parse_dep_spec("^1.2.3")?
+    assert d.kind == "registry" && d.constraint == "^1.2.3" && d.raw == "^1.2.3"
+    let empty = parse_dep_spec("")?
+    assert empty.kind == "registry" && empty.raw == "latest"
+    let p = parse_dep_spec("path:../local-lib")?
+    assert p.kind == "path" && p.constraint == "../local-lib" && p.raw == "path:../local-lib"
+    let g = parse_dep_spec("github:owner/repo@v1.2.3")?
+    assert g.kind == "git" && g.constraint == "https://github.com/owner/repo.git" && g.git_ref == "v1.2.3"
+    assert g.raw == "git:https://github.com/owner/repo.git#v1.2.3"
+    let g2 = parse_dep_spec("git+https://example.com/a/b.git")?
+    assert g2.kind == "git" && g2.git_ref == "" && g2.raw == "git:https://example.com/a/b.git"
+    let bad = try parse_dep_spec("not a range")
+    assert bad is .Err
+    let bad2 = try parse_dep_spec("path:")
+    assert bad2 is .Err
+    let named = make_dependency("demo", "^1.0.0")?
+    assert named.name == "demo"
+    let badname = try make_dependency("Bad-Name", "^1.0.0")
+    assert badname is .Err
+}
+
+test "manifest load save roundtrip" {
+    provide { std.sys.Host } {
+        let dir = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-manifest-test-${bpkg.core.random_hex(6)}")
+        let m = default_manifest()
+        m.description = "demo package"
+        m.license = "MIT"
+        m.keywords = ["demo", "test"]
+        m.dependencies.push(make_dependency("foo", "^1.0.0")?)
+        m.dependencies.push(make_dependency("bar", "path:../bar")?)
+        m.dev_dependencies.push(make_dependency("testkit", "~0.2.0")?)
+        m.bin.push(BinEntry { command: "demo", entry: "demo.main" })
+        m.scripts.push(ScriptEntry { name: "test", command: "blood test" })
+        save_manifest(dir, m.clone())?
+        let loaded = load_manifest(dir)?
+        let lm: Manifest = loaded.0
+        assert loaded.1
+        assert lm.description == "demo package" && lm.license == "MIT"
+        assert lm.dependencies.len() == 2u64
+        let .Some(foo_dep) = find_dep(lm.dependencies, "foo") else { assert false; return }
+        assert foo_dep.raw == "^1.0.0"
+        let dev = find_dep(lm.dev_dependencies, "testkit")
+        assert dev is .Some(x) && x.raw == "~0.2.0"
+        assert lm.bin.len() == 1u64 && lm.bin[0].command == "demo"
+        assert lm.scripts.len() == 1u64
+        let text = bpkg.core.fs_read_text(manifest_path(dir))?
+        assert text.starts_with("{") && text.contains("\"schema\": 1")
+        bpkg.core.fs_remove_tree(dir)?
+    }
+}
+
+test "package.blood parse and rewrite" {
+    let src = "// header comment\nPackage {\n    name: \"app\"\n    version: \"0.2.0\"\n    entry: \"app.main\" // trailing\n    deps: [\n        Dep { name: \"native\", source: .Git { url: \"https://example.com/native.git\", tag: \"v1.0.0\" } }\n    ]\n}\n"
+    let bp = parse_blood_package(src)?
+    assert bp.name == "app" && bp.version == "0.2.0" && bp.entry == "app.main"
+    assert bp.deps.len() == 1u64 && bp.deps[0].name == "native" && bp.deps[0].source_kind == "git" && bp.deps[0].tag == "v1.0.0"
+    let out = rewrite_project_deps(src, ["alpha", "beta"], ["testkit"])?
+    assert out.contains("// header comment")
+    assert out.contains("entry: \"app.main\" // trailing")
+    assert out.contains("Dep { name: \"native\"")
+    assert out.contains("Dep { name: \"alpha\", source: .Path { path: \".bloodpkg/deps/alpha\" } }")
+    assert out.contains("test_deps: [")
+    assert out.contains("Dep { name: \"testkit\", source: .Path { path: \".bloodpkg/deps/testkit\" } }")
+    let bp2 = parse_blood_package(out)?
+    assert bp2.deps.len() == 3u64 && bp2.test_deps.len() == 1u64
+    let out2 = rewrite_project_deps(out, [], [])?
+    assert !out2.contains("test_deps")
+    assert out2.contains("Dep { name: \"native\"")
+    assert !out2.contains("alpha")
+}
+
+test "package.blood insert into minimal" {
+    let src = "Package {\n    name: \"mini\"\n}\n"
+    let out = rewrite_project_deps(src, ["lib"], [])?
+    let bp = parse_blood_package(out)?
+    assert bp.deps.len() == 1u64 && bp.deps[0].name == "lib" && bp.deps[0].path == ".bloodpkg/deps/lib"
+    let one_line = "Package { name: \"mini\" }"
+    let out2 = rewrite_project_deps(one_line, ["lib"], [])?
+    let bp2 = parse_blood_package(out2)?
+    assert bp2.deps.len() == 1u64
+}
+
+test "package.blood vendored rewrite and caps" {
+    let src = "Package {\n    name: \"mid\"\n    version: \"1.0.0\"\n    deps: [\n        Dep { name: \"old\", source: .Path { path: \".bloodpkg/deps/old\" } },\n        Dep { name: \"native\", source: .Blood }\n    ]\n    test_deps: [\n        Dep { name: \"dev\", source: .Path { path: \".bloodpkg/deps/dev\" } }\n    ]\n}\n"
+    let out = rewrite_vendored_deps(src, ["leaf"])?
+    let bp = parse_blood_package(out)?
+    assert !bp.has_test_deps && bp.test_deps.len() == 0u64
+    assert bp.deps.len() == 2u64 && bp.deps[0].name == "native" && bp.deps[1].name == "leaf" && bp.deps[1].path == "../leaf"
+    let caps_src = "Package {\n    name: \"app\"\n    deps: [\n        Dep { name: \"foo\", source: .Path { path: \".bloodpkg/deps/foo\" }, caps: [.Fs] }\n    ]\n}\n"
+    let caps_out = rewrite_project_deps(caps_src, ["foo", "bar"], [])?
+    assert caps_out.contains("caps: [.Fs]")
+    assert caps_out.contains("name: \"bar\"")
+}
+
+test "workspace ensure and package spec" {
+    provide { std.sys.Host } {
+        let dir = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-ws-test-${bpkg.core.random_hex(6)}")
+        let ws = bpkg.core.path_join(dir, "workspace.blood")
+        let changed = ensure_workspace_file(ws, ["."], ".bloodpkg/deps/*")?
+        assert changed
+        let text = bpkg.core.fs_read_text(ws)?
+        assert text.contains("\".bloodpkg/deps/*\"")
+        let changed2 = ensure_workspace_file(ws, ["."], ".bloodpkg/deps/*")?
+        assert !changed2
+        let existing = "// my workspace\nWorkspace {\n    members: [\"app\"] // members\n    default: \"app\"\n}\n"
+        bpkg.core.fs_write_text(ws, existing)?
+        let changed3 = ensure_workspace_file(ws, [], "app/.bloodpkg/deps/*")?
+        assert changed3
+        let parsed = load_workspace(ws)?
+        assert parsed.members.len() == 2u64 && parsed.members[1] == "app/.bloodpkg/deps/*"
+        let after = bpkg.core.fs_read_text(ws)?
+        assert after.contains("// my workspace") && after.contains("default: \"app\"")
+        // load_package_spec combines package.blood and bloodpkg.json.
+        let pkg = bpkg.core.path_join(dir, "pkg")
+        bpkg.core.fs_write_text(bpkg.core.path_join(pkg, "package.blood"), "Package {\n    name: \"demo\"\n    version: \"1.2.0\"\n    entry: \"demo.main\"\n}\n")?
+        let m = default_manifest()
+        m.dependencies.push(make_dependency("foo", "^1.0.0")?)
+        save_manifest(pkg, m)?
+        let spec = load_package_spec(pkg)?
+        assert spec.name == "demo" && spec.version == "1.2.0" && spec.dependencies.len() == 1u64
+        assert spec.bin.len() == 1u64 && spec.bin[0].command == "demo" && spec.bin[0].entry == "demo.main"
+        bpkg.core.fs_remove_tree(dir)?
+    }
+}

@@ -1,0 +1,138 @@
+namespace bpkg.project
+
+fn test_cfg(home: str) -> bpkg.config.Config {
+    bpkg.config.Config { home: home.clone(), registry: "http://registry.test".clone(), token: "".clone(), token_explicit: false, offline: false, json: false, no_color: false }
+}
+
+fn write_pkg(dir: str, name: str, version: str, entry: str, source_file: str, source_text: str, bin: bool) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    let pb: str = if entry.len() > 0u64 {
+        "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n    entry: \"${entry}\"\n}\n"
+    } else {
+        "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n}\n"
+    }
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "package.blood"), pb)?
+    let m = bpkg.manifest.default_manifest()
+    m.description = "test package".clone()
+    if bin {
+        m.bin.push(bpkg.manifest.BinEntry { command: name.clone(), entry: entry.clone() })
+    }
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), source_file.clone()), source_text)?
+}
+
+fn has_file(path: str) -> bool needs { std.sys.Fs } {
+    bpkg.core.fs_exists(path)
+}
+
+test "project path install add remove update verify" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-proj-${bpkg.core.random_hex(6)}")
+        let home: str = bpkg.core.path_join(root.clone(), "home")
+        let lib_dir: str = bpkg.core.path_join(root.clone(), "lib")
+        let bin_dir: str = bpkg.core.path_join(root.clone(), "binpkg")
+        let app_dir: str = bpkg.core.path_join(root.clone(), "app")
+        write_pkg(lib_dir.clone(), "lib", "1.0.0", "", "lib.blood", "namespace lib\n\npub fn value() -> u8 { 1u8 }\n", false)?
+        bpkg.core.fs_write_text(bpkg.core.path_join(lib_dir.clone(), "lib_tests.blood"), "namespace lib\n\ntest \"v\" { assert value() == 1u8 }\n")?
+        write_pkg(bin_dir.clone(), "binpkg", "0.1.0", "binpkg.main", "main.blood", "namespace binpkg\n\npub fn main() -> u8 { 0u8 }\n", true)?
+        bpkg.core.fs_write_text(bpkg.core.path_join(bin_dir.clone(), "main_tests.blood"), "namespace binpkg\n\ntest \"b\" { assert true }\n")?
+        write_pkg(app_dir.clone(), "app", "0.1.0", "app.main", "main.blood", "namespace app\n\npub fn main() -> u8 { 0u8 }\n", true)?
+        let cfg: bpkg.config.Config = test_cfg(home.clone())
+        let add_lib: AddResult = add_dependency(cfg.clone(), app_dir.clone(), "path:../lib".clone(), false)?
+        assert add_lib.dependency.name == "lib" && add_lib.result.packages.len() == 1u64
+        assert add_lib.result.installed.contains("lib".clone())
+        let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(app_dir.clone())?
+        let lock: bpkg.lockfile.LockFile = lock_opt ?? fail bpkg.core.app_error("test", "lock missing")
+        let lib_locked: bpkg.lockfile.LockedPackage = bpkg.lockfile.find_locked(lock.clone(), "lib".clone()) ?? fail bpkg.core.app_error("test", "lib not locked")
+        assert lib_locked.version == "1.0.0" && lib_locked.source == "path" && lib_locked.path == "../lib"
+        assert lib_locked.hash.len() > 0u64 && lib_locked.vendor_hash.len() > 0u64 && !lib_locked.dev
+        assert has_file(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/lib/lib.blood"))
+        assert !has_file(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/lib/lib_tests.blood"))
+        assert has_file(bpkg.core.path_join(app_dir.clone(), "workspace.blood"))
+        let ws: bpkg.manifest.WorkspaceBlood = bpkg.manifest.load_workspace(bpkg.core.path_join(app_dir.clone(), "workspace.blood"))?
+        assert ws.members.contains(".".clone()) && ws.members.contains(".bloodpkg/deps/*".clone())
+        let pb: bpkg.manifest.PackageBlood = bpkg.manifest.load_blood_package(bpkg.core.path_join(app_dir.clone(), "package.blood"))?
+        assert pb.deps.len() == 1u64 && pb.deps[0].name == "lib" && pb.deps[0].path == ".bloodpkg/deps/lib"
+        let issues: Vec<str> = verify_project(cfg.clone(), app_dir.clone())?
+        assert issues.len() == 0u64
+        // Adding a binary package strips its entry source and creates a placeholder library source.
+        let add_bin: AddResult = add_dependency(cfg.clone(), app_dir.clone(), "../binpkg".clone(), false)?
+        assert add_bin.dependency.name == "binpkg"
+        assert !has_file(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/binpkg/main.blood"))
+        assert !has_file(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/binpkg/main_tests.blood"))
+        assert has_file(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/binpkg/lib.blood"))
+        let bp_vendor: bpkg.manifest.PackageBlood = bpkg.manifest.load_blood_package(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/binpkg/package.blood"))?
+        assert bp_vendor.entry.len() == 0u64
+        assert verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        // Tree / why / list.
+        let tree: TreeNode = tree_project(app_dir.clone())?
+        assert tree.name == "app" && tree.children.len() == 2u64
+        let why_bin: WhyResult = why_project(app_dir.clone(), "binpkg".clone())?
+        assert why_bin.found && why_bin.direct && why_bin.paths.len() == 1u64
+        let rows: Vec<ListRow> = list_packages(app_dir.clone())?
+        assert rows.len() == 2u64
+        // Dev dependency placement and frozen validation.
+        let dev_add: AddResult = add_dependency(cfg.clone(), app_dir.clone(), "path:../lib".clone(), true)?
+        assert dev_add.result.packages.len() == 2u64
+        let pb2: bpkg.manifest.PackageBlood = bpkg.manifest.load_blood_package(bpkg.core.path_join(app_dir.clone(), "package.blood"))?
+        assert pb2.deps.len() == 1u64 && pb2.deps[0].name == "binpkg"
+        assert pb2.test_deps.len() == 1u64 && pb2.test_deps[0].name == "lib"
+        let lock2: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock2 missing")
+        assert bpkg.lockfile.find_locked(lock2.clone(), "lib".clone()) is .Some(lp) && lp.dev
+        assert verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        // Move lib back to production dependencies.
+        let _ = add_dependency(cfg.clone(), app_dir.clone(), "path:../lib".clone(), false)?
+        let lock3: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock3 missing")
+        assert bpkg.lockfile.find_locked(lock3.clone(), "lib".clone()) is .Some(lp) && !lp.dev
+        // Source drift is reported by verify and repaired by update.
+        bpkg.core.fs_write_text(bpkg.core.path_join(lib_dir.clone(), "lib.blood"), "namespace lib\n\npub fn value() -> u8 { 2u8 }\n")?
+        let issues2: Vec<str> = verify_project(cfg.clone(), app_dir.clone())?
+        assert issues2.len() == 1u64 && issues2[0].contains("changed")
+        let upd: InstallResult = update_project(cfg.clone(), app_dir.clone(), [])?
+        assert upd.changed && upd.installed.contains("lib".clone())
+        assert verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        // Frozen install rebuilds missing vendors and restores tampered ones.
+        bpkg.core.fs_remove_tree(bpkg.core.path_join(app_dir.clone(), ".bloodpkg"))?
+        let fr: InstallResult = install_project(cfg.clone(), app_dir.clone(), true)?
+        assert fr.frozen && fr.installed.len() == 2u64
+        assert verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        bpkg.core.fs_write_text(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/lib/lib.blood"), "namespace lib\n\npub fn value() -> u8 { 9u8 }\n")?
+        let issues3: Vec<str> = verify_project(cfg.clone(), app_dir.clone())?
+        assert issues3.len() == 1u64 && issues3[0].contains("modified")
+        let fr2: InstallResult = install_project(cfg.clone(), app_dir.clone(), true)?
+        assert fr2.installed.contains("lib".clone())
+        assert verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        // Remove prunes vendor and lock entries.
+        let rem: RemoveResult = remove_dependency(cfg.clone(), app_dir.clone(), "binpkg".clone())?
+        assert rem.dependency.name == "binpkg" && rem.result.removed.contains("binpkg".clone())
+        assert !has_file(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/binpkg/package.blood"))
+        let lock4: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock4 missing")
+        assert bpkg.lockfile.find_locked(lock4, "binpkg".clone()) is .None
+        assert verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        // Failed add rolls back the manifest.
+        let manifest_before: str = bpkg.core.fs_read_text(bpkg.manifest.manifest_path(app_dir.clone()))?
+        let res: Result<AddResult, bpkg.core.AppError> = try add_dependency(cfg.clone(), app_dir.clone(), "path:../missing".clone(), false)
+        match res {
+            .Err(_) => {}
+            .Ok(_) => assert false,
+        }
+        let manifest_after: str = bpkg.core.fs_read_text(bpkg.manifest.manifest_path(app_dir.clone()))?
+        assert manifest_before == manifest_after
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}
+
+test "frozen install requires a lockfile" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-proj-fr-${bpkg.core.random_hex(6)}")
+        let app_dir: str = bpkg.core.path_join(root.clone(), "app")
+        write_pkg(app_dir.clone(), "app", "0.1.0", "", "lib.blood", "namespace app\n", false)?
+        let cfg: bpkg.config.Config = test_cfg(bpkg.core.path_join(root.clone(), "home"))
+        let res: Result<InstallResult, bpkg.core.AppError> = try install_project(cfg, app_dir.clone(), true)
+        match res {
+            .Err(e) => assert e.kind == "lock_missing",
+            .Ok(_) => assert false,
+        }
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}

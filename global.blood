@@ -1,0 +1,579 @@
+namespace bpkg.global
+
+pub struct GlobalBin {
+    pub command: str,
+    pub entry: str,
+}
+
+pub struct GlobalPackage {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+    pub registry: str,
+    pub url: str,
+    pub git_ref: str,
+    pub commit: str,
+    pub integrity: str,
+    pub hash: str,
+    pub entry: str,
+    pub bins: Vec<GlobalBin>,
+    pub dependencies: Vec<str>,
+    pub installed_at: str,
+    pub dir: str,
+}
+
+pub struct GlobalState {
+    pub schema: u64,
+    pub packages: Vec<GlobalPackage>,
+}
+
+pub struct GlobalInstallResult {
+    pub package: GlobalPackage,
+    pub previous_version: str,
+    pub changed: bool,
+    pub already_installed: bool,
+    pub updated: bool,
+}
+
+pub struct GlobalUninstallResult {
+    pub name: str,
+    pub version: str,
+    pub removed_bins: Vec<str>,
+}
+
+struct Materialized {
+    root_hash: str,
+    packages: Vec<bpkg.lockfile.LockedPackage>,
+}
+
+fn empty_state() -> GlobalState {
+    GlobalState { schema: 1u64, packages: [] }
+}
+
+fn global_bin_to_json(b: GlobalBin) -> str {
+    "{\"command\": ${bpkg.core.json_quote(b.command)}, \"entry\": ${bpkg.core.json_quote(b.entry)}}"
+}
+
+pub fn global_package_to_json(p: GlobalPackage) -> str {
+    let bins: Vec<str> = []
+    for b in p.bins.clone() {
+        bins.push(global_bin_to_json(b))
+    }
+    let fields: Vec<(str, str)> = []
+    fields.push(("name".clone(), bpkg.core.json_quote(p.name.clone())))
+    fields.push(("version".clone(), bpkg.core.json_quote(p.version.clone())))
+    fields.push(("source".clone(), bpkg.core.json_quote(p.source.clone())))
+    fields.push(("registry".clone(), bpkg.core.json_quote(p.registry.clone())))
+    if p.url.len() > 0u64 {
+        fields.push(("url".clone(), bpkg.core.json_quote(p.url.clone())))
+        fields.push(("ref".clone(), bpkg.core.json_quote(p.git_ref.clone())))
+        fields.push(("commit".clone(), bpkg.core.json_quote(p.commit.clone())))
+    }
+    fields.push(("integrity".clone(), bpkg.core.json_quote(p.integrity.clone())))
+    fields.push(("hash".clone(), bpkg.core.json_quote(p.hash.clone())))
+    fields.push(("entry".clone(), bpkg.core.json_quote(p.entry.clone())))
+    fields.push(("bins".clone(), bpkg.core.json_array_raw(bins)))
+    fields.push(("dependencies".clone(), bpkg.core.json_str_list(p.dependencies.clone())))
+    fields.push(("installedAt".clone(), bpkg.core.json_quote(p.installed_at.clone())))
+    fields.push(("dir".clone(), bpkg.core.json_quote(p.dir.clone())))
+    bpkg.core.json_map_raw(fields)
+}
+
+pub fn state_to_json(s: GlobalState) -> str {
+    let pkgs: Vec<GlobalPackage> = s.packages.clone()
+    let n: u64 = pkgs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: GlobalPackage = pkgs[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && pkgs[j.to_u64()].name > cur.name {
+            pkgs[j.to_u64() + 1u64] = pkgs[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        pkgs[at.to_u64()] = cur
+        i += 1u64
+    }
+    let items: Vec<str> = []
+    for p in pkgs {
+        items.push(global_package_to_json(p))
+    }
+    let arr: str = bpkg.core.json_array_raw(items)
+    "{\n  \"schema\": 1,\n  \"packages\": ${arr}\n}\n"
+}
+
+fn parse_global_bin(v: std.json.Value) -> GlobalBin {
+    GlobalBin { command: bpkg.core.jstr(v, "command"), entry: bpkg.core.jstr(v, "entry") }
+}
+
+fn parse_global_package(v: std.json.Value) -> GlobalPackage {
+    let bins: Vec<GlobalBin> = []
+    for b in move bpkg.core.jlist(v.clone(), "bins") {
+        bins.push(parse_global_bin(b))
+    }
+    let name: str = bpkg.core.jstr(v.clone(), "name")
+    let version: str = bpkg.core.jstr(v.clone(), "version")
+    let dir: str = bpkg.core.jstr(v.clone(), "dir")
+    if dir.len() == 0u64 {
+        dir = "global/packages/${name}/${version}".clone()
+    }
+    let url: str = bpkg.core.jstr(v.clone(), "url")
+    let source: str = bpkg.core.jstr(v.clone(), "source")
+    if source.len() == 0u64 {
+        source = if url.len() > 0u64 { "git".clone() } else { "registry".clone() }
+    }
+    GlobalPackage {
+        name: name.clone(),
+        version: version.clone(),
+        source,
+        registry: bpkg.core.jstr(v.clone(), "registry"),
+        url,
+        git_ref: bpkg.core.jstr(v.clone(), "ref"),
+        commit: bpkg.core.jstr(v.clone(), "commit"),
+        integrity: bpkg.core.jstr(v.clone(), "integrity"),
+        hash: bpkg.core.jstr(v.clone(), "hash"),
+        entry: bpkg.core.jstr(v.clone(), "entry"),
+        bins,
+        dependencies: bpkg.core.jstr_list(v.clone(), "dependencies"),
+        installed_at: bpkg.core.jstr(v.clone(), "installedAt"),
+        dir,
+    }
+}
+
+pub fn load_state(home: str) -> GlobalState needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let path: str = bpkg.config.global_state_path(home.clone())
+    if !bpkg.core.fs_exists(path.clone()) {
+        return empty_state()
+    }
+    let text: str = bpkg.core.fs_read_text(path.clone())?
+    let v = bpkg.core.parse_json(text) catch {
+        e => fail bpkg.core.AppError { kind: "config_error", message: "invalid ${path}: ${e.message}" }
+    }
+    let schema: u64 = bpkg.core.ju64(v.clone(), "schema")
+    if schema != 1u64 {
+        fail bpkg.core.AppError { kind: "config_error", message: "unsupported global state schema ${schema} in ${path}" }
+    }
+    let st: GlobalState = GlobalState { schema: 1u64, packages: [] }
+    for item in move bpkg.core.jlist(v.clone(), "packages") {
+        st.packages.push(parse_global_package(item))
+    }
+    st
+}
+
+pub fn save_state(home: str, state: GlobalState) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_write_atomic(bpkg.config.global_state_path(home.clone()), state_to_json(state))?
+}
+
+pub fn find_package(state: GlobalState, name: str) -> Option<GlobalPackage> {
+    for p in state.packages {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_bin(state: GlobalState, command: str) -> Option<(GlobalPackage, GlobalBin)> {
+    let want: str = bpkg.core.lower_ascii(command.clone())
+    for p in state.packages {
+        for b in p.bins.clone() {
+            if bpkg.core.lower_ascii(b.command.clone()) == want {
+                return .Some((p.clone(), b.clone()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn shim_path(home: str, command: str) -> str {
+    if std.os.windows() {
+        return bpkg.core.path_join(bpkg.config.bin_dir(home.clone()), "${command}.exe")
+    }
+    bpkg.core.path_join(bpkg.config.bin_dir(home.clone()), command.clone())
+}
+
+fn make_executable(path: str) needs { std.sys.Process } {
+    if !std.os.windows() {
+        let cmd = std.sys.command("chmod")
+        std.sys.arg(mut cmd, "+x")
+        std.sys.arg(mut cmd, path)
+        let _ = std.sys.Process.run(cmd) catch { _ => return }
+    }
+}
+
+fn ensure_shim(home: str, command: str, self_exe: str) needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    if !bpkg.core.fs_exists(self_exe.clone()) {
+        fail bpkg.core.AppError { kind: "io_error", message: "cannot locate the bpkg executable to create the \"${command}\" command shim" }
+    }
+    let data: Vec<u8> = bpkg.core.fs_read_bytes(self_exe.clone())?
+    let target: str = shim_path(home.clone(), command.clone())
+    bpkg.core.fs_write_bytes_atomic(target.clone(), data)?
+    make_executable(target)
+}
+
+fn effective_root_bins(c: bpkg.resolver.Candidate) -> Vec<GlobalBin> {
+    let out: Vec<GlobalBin> = []
+    for b in c.bin.clone() {
+        out.push(GlobalBin { command: b.command.clone(), entry: b.entry.clone() })
+    }
+    if out.len() == 0u64 && c.entry.len() > 0u64 {
+        out.push(GlobalBin { command: c.name.clone(), entry: c.entry.clone() })
+    }
+    out
+}
+
+fn materialize_global(cfg: bpkg.config.Config, root: bpkg.resolver.Candidate, deps: Vec<bpkg.resolver.Candidate>, dest: str) -> Materialized needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let root_src: str = bpkg.store.ensure_package_source(cfg.clone(), root.clone())?
+    let root_hash: str = bpkg.core.hash_dir(root_src.clone())?
+    bpkg.store.copy_root_source(cfg.clone(), root.clone(), dest.clone())?
+    let root_dep_names: Vec<str> = bpkg.store.dependency_names(root.dependencies.clone())
+    // Normalize the materialized root manifest: prod dependencies only.
+    let loaded = bpkg.manifest.load_manifest(dest.clone())?
+    let m: bpkg.manifest.Manifest = loaded.0
+    m.dependencies = root.dependencies.clone()
+    m.dev_dependencies = []
+    bpkg.manifest.save_manifest(dest.clone(), m)?
+    // Rewrite root package.blood to managed vendor paths.
+    let pb_path: str = bpkg.core.path_join(dest.clone(), "package.blood")
+    let src: str = bpkg.core.fs_read_text(pb_path.clone())?
+    let rewritten: str = bpkg.manifest.rewrite_project_deps(src, root_dep_names, [])?
+    bpkg.core.fs_write_text(pb_path.clone(), rewritten)?
+    let locked: Vec<bpkg.lockfile.LockedPackage> = []
+    for c in deps.clone() {
+        let lp: bpkg.lockfile.LockedPackage = bpkg.store.vendor_candidate(cfg.clone(), dest.clone(), c.clone())?
+        locked.push(lp)
+    }
+    let _ = bpkg.manifest.ensure_workspace_file(bpkg.core.path_join(dest.clone(), "workspace.blood"), ["."], ".bloodpkg/deps/*")?
+    let lock: bpkg.lockfile.LockFile = bpkg.lockfile.LockFile { schema: 1u64, root: root.name.clone(), packages: locked.clone() }
+    bpkg.lockfile.save_lock(dest.clone(), lock)?
+    Materialized { root_hash, packages: locked }
+}
+
+fn install_global_candidate(cfg: bpkg.config.Config, name: str, candidates: Vec<bpkg.resolver.Candidate>, self_exe: str, force: bool, source: str, url: str, git_ref: str, commit: str) -> GlobalInstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bpkg.core.AppError } {
+    let root_opt: Option<bpkg.resolver.Candidate> = bpkg.resolver.find_candidate(candidates.clone(), name.clone())
+    let root: bpkg.resolver.Candidate = match root_opt {
+        .Some(c) => c,
+        .None => fail bpkg.core.AppError { kind: "manifest_error", message: "resolved dependency graph does not contain ${name}" },
+    }
+    let bins: Vec<GlobalBin> = effective_root_bins(root.clone())
+    if bins.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package ${name}@${root.version} has no entry point or bin commands and cannot be installed globally" }
+    }
+    let state: GlobalState = load_state(cfg.home.clone())?
+    if !bpkg.core.fs_exists(self_exe.clone()) {
+        fail bpkg.core.AppError { kind: "io_error", message: "cannot locate the bpkg executable to create command shims" }
+    }
+    let old_opt: Option<GlobalPackage> = find_package(state.clone(), name.clone())
+    for b in bins.clone() {
+        if !bpkg.core.is_valid_bin_name(b.command.clone()) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid bin command \"${b.command}\"" }
+        }
+        if bpkg.core.is_reserved_command(b.command.clone()) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "bin command \"${b.command}\" is reserved" }
+        }
+        let want: str = bpkg.core.lower_ascii(b.command.clone())
+        for p in state.packages.clone() {
+            if p.name == name {
+                continue
+            }
+            for eb in p.bins.clone() {
+                if bpkg.core.lower_ascii(eb.command.clone()) == want {
+                    fail bpkg.core.AppError { kind: "already_exists", message: "command \"${b.command}\" for package ${name} is already provided by globally installed package ${p.name}" }
+                }
+            }
+        }
+    }
+    let rel_dir: str = "global/packages/${name}/${root.version.clone()}"
+    let final_dir: str = bpkg.core.path_join(cfg.home.clone(), rel_dir.clone())
+    if !force && old_opt is .Some(op) {
+        let same_version: bool = op.version == root.version
+        let same_source: bool = op.source == source && op.url == url && (source != "git" || op.commit == commit)
+        let shims_ok: bool = true
+        for b in bins.clone() {
+            if !bpkg.core.fs_exists(shim_path(cfg.home.clone(), b.command.clone())) {
+                shims_ok = false
+            }
+        }
+        if same_version && same_source && shims_ok && bpkg.core.fs_is_dir(final_dir.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(final_dir.clone(), "package.blood")) {
+            return GlobalInstallResult { package: op.clone(), previous_version: op.version.clone(), changed: false, already_installed: true, updated: false }
+        }
+    }
+    let tmp_root: str = bpkg.core.path_join(bpkg.config.global_dir(cfg.home.clone()), "tmp")
+    let tmp_dir: str = bpkg.core.path_join(tmp_root.clone(), "${name}-${root.version.clone()}-${bpkg.core.random_hex(6)}")
+    bpkg.core.fs_remove_tree(tmp_dir.clone())?
+    let deps: Vec<bpkg.resolver.Candidate> = []
+    for c in candidates.clone() {
+        if c.name != name {
+            deps.push(c.clone())
+        }
+    }
+    let built: Materialized = materialize_global(cfg.clone(), root.clone(), deps, tmp_dir.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    let parent: str = bpkg.core.path_dirname(final_dir.clone()) ?? "."
+    bpkg.core.fs_make_dir_all(parent.clone())?
+    bpkg.core.fs_remove_tree(final_dir.clone())?
+    bpkg.core.fs_rename(tmp_dir.clone(), final_dir.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp_dir.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    for b in bins.clone() {
+        ensure_shim(cfg.home.clone(), b.command.clone(), self_exe.clone())?
+    }
+    let now: str = bpkg.core.now_rfc3339()
+    let dep_names: Vec<str> = []
+    for p in built.packages.clone() {
+        dep_names.push(p.name.clone())
+    }
+    let new_pkg: GlobalPackage = GlobalPackage {
+        name: name.clone(),
+        version: root.version.clone(),
+        source: source.clone(),
+        registry: root.registry.clone(),
+        url: url.clone(),
+        git_ref: git_ref.clone(),
+        commit: commit.clone(),
+        integrity: root.integrity.clone(),
+        hash: built.root_hash.clone(),
+        entry: root.entry.clone(),
+        bins: bins.clone(),
+        dependencies: dep_names.clone(),
+        installed_at: now,
+        dir: rel_dir.clone(),
+    }
+    let new_packages: Vec<GlobalPackage> = []
+    for p in state.packages.clone() {
+        if p.name != name {
+            new_packages.push(p.clone())
+        }
+    }
+    new_packages.push(new_pkg.clone())
+    let new_state: GlobalState = GlobalState { schema: 1u64, packages: new_packages }
+    save_state(cfg.home.clone(), new_state)?
+    // Clean up old version directory and obsolete shims after the state switch.
+    let previous_version: str = "".clone()
+    let previous_commit: str = "".clone()
+    if old_opt is .Some(op) {
+        previous_version = op.version.clone()
+        previous_commit = op.commit.clone()
+        if op.dir != rel_dir {
+            let old_abs: str = bpkg.core.path_join(cfg.home.clone(), op.dir.clone())
+            bpkg.core.fs_remove_tree(old_abs.clone()) catch { _ => () }
+        }
+        for ob in op.bins.clone() {
+            let keep: bool = false
+            for nb in bins.clone() {
+                if bpkg.core.lower_ascii(ob.command.clone()) == bpkg.core.lower_ascii(nb.command.clone()) {
+                    keep = true
+                }
+            }
+            if !keep {
+                let sp: str = shim_path(cfg.home.clone(), ob.command.clone())
+                if bpkg.core.fs_exists(sp.clone()) {
+                    bpkg.core.fs_remove_file(sp.clone()) catch { _ => () }
+                }
+            }
+        }
+    }
+    let updated: bool = previous_version.len() > 0u64 && (previous_version != root.version || (source == "git" && previous_commit != commit))
+    GlobalInstallResult { package: new_pkg, previous_version, changed: true, already_installed: false, updated }
+}
+
+pub fn install_global(cfg: bpkg.config.Config, name: str, constraint_raw: str, self_exe: str, force: bool) -> GlobalInstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bpkg.core.AppError } {
+    if !bpkg.core.is_valid_registry_name(name.clone()) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${name}\" (registry names use lowercase letters, digits and underscores)" }
+    }
+    let req: bpkg.resolver.Requirement = bpkg.resolver.single_root_requirement(name.clone(), constraint_raw.clone(), cfg.registry.clone()) catch {
+        e => fail bpkg.core.AppError { kind: e.kind, message: e.message }
+    }
+    let opts: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions { registry: cfg.registry.clone(), offline: cfg.offline, home: cfg.home.clone(), include_dev: false, preferred: [] }
+    let candidates: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve([req], opts, "global")?
+    install_global_candidate(cfg, name.clone(), candidates, self_exe, force, "registry".clone(), "".clone(), "".clone(), "".clone())?
+}
+
+pub fn install_global_git(cfg: bpkg.config.Config, name: str, url: str, ref_raw: str, self_exe: str, force: bool) -> GlobalInstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bpkg.core.AppError } {
+    if !bpkg.core.is_valid_package_name(name.clone()) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${name}\"" }
+    }
+    if url.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "git dependency URL must not be empty" }
+    }
+    let raw: str = if ref_raw.len() > 0u64 { "git:${url}#${ref_raw}" } else { "git:${url}" }
+    let req: bpkg.resolver.Requirement = bpkg.resolver.Requirement {
+        name: name.clone(),
+        raw,
+        kind: "git".clone(),
+        constraint: url.clone(),
+        git_ref: ref_raw.clone(),
+        required_by: "global".clone(),
+        base_dir: "".clone(),
+        dev: false,
+    }
+    let opts: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions { registry: cfg.registry.clone(), offline: cfg.offline, home: cfg.home.clone(), include_dev: false, preferred: [] }
+    let candidates: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve([req], opts, "global")?
+    let root: bpkg.resolver.Candidate = match bpkg.resolver.find_candidate(candidates.clone(), name.clone()) {
+        .Some(c) => c,
+        .None => fail bpkg.core.AppError { kind: "manifest_error", message: "resolved dependency graph does not contain ${name}" },
+    }
+    if root.source != "git" {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "global package ${name} did not resolve to a git source" }
+    }
+    install_global_candidate(cfg, name.clone(), candidates, self_exe, force, "git".clone(), root.url.clone(), root.git_ref.clone(), root.commit.clone())?
+}
+
+pub fn install_global_spec(cfg: bpkg.config.Config, raw_spec: str, self_exe: str, force: bool) -> GlobalInstallResult needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bpkg.core.AppError } {
+    let t: str = raw_spec.trim().clone()
+    if t.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package spec must not be empty" }
+    }
+    if bpkg.git.is_git_spec(t.clone()) {
+        let dep: bpkg.manifest.Dependency = bpkg.git.dependency_from_spec(cfg.home.clone(), cfg.offline, t.clone())?
+        return install_global_git(cfg, dep.name.clone(), dep.constraint.clone(), dep.git_ref.clone(), self_exe, force)?
+    }
+    let name: str = t.clone()
+    let range: str = "latest".clone()
+    if bpkg.core.split_last(t.clone(), "@") is .Some(pair) {
+        name = pair.0.trim().clone()
+        range = pair.1.trim().clone()
+        if range.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package spec \"${raw_spec}\"" }
+        }
+    }
+    install_global(cfg, name, range, self_exe, force)?
+}
+
+pub fn uninstall_global(cfg: bpkg.config.Config, name: str) -> GlobalUninstallResult needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let state: GlobalState = load_state(cfg.home.clone())?
+    let pkg: GlobalPackage = match find_package(state.clone(), name.clone()) {
+        .Some(p) => p,
+        .None => fail bpkg.core.AppError { kind: "not_found", message: "package \"${name}\" is not installed globally" },
+    }
+    let removed_bins: Vec<str> = []
+    for b in pkg.bins.clone() {
+        let sp: str = shim_path(cfg.home.clone(), b.command.clone())
+        if bpkg.core.fs_exists(sp.clone()) {
+            bpkg.core.fs_remove_file(sp.clone()) catch { _ => () }
+        }
+        removed_bins.push(b.command.clone())
+    }
+    let pkg_root: str = bpkg.core.path_join(bpkg.config.global_packages_dir(cfg.home.clone()), name.clone())
+    bpkg.core.fs_remove_tree(pkg_root)?
+    let new_packages: Vec<GlobalPackage> = []
+    for p in state.packages.clone() {
+        if p.name != name {
+            new_packages.push(p.clone())
+        }
+    }
+    save_state(cfg.home.clone(), GlobalState { schema: 1u64, packages: new_packages })?
+    GlobalUninstallResult { name: name.clone(), version: pkg.version.clone(), removed_bins: removed_bins.clone() }
+}
+
+pub fn list_global(home: str) -> Vec<GlobalPackage> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let state: GlobalState = load_state(home.clone())?
+    let out: Vec<GlobalPackage> = state.packages.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: GlobalPackage = out[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && out[j.to_u64()].name > cur.name {
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        out[at.to_u64()] = cur
+        i += 1u64
+    }
+    out
+}
+
+pub fn update_global(cfg: bpkg.config.Config, name_opt: str, self_exe: str) -> Vec<GlobalInstallResult> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bpkg.core.AppError } {
+    let state: GlobalState = load_state(cfg.home.clone())?
+    let targets: Vec<str> = []
+    if name_opt.len() > 0u64 {
+        if find_package(state.clone(), name_opt.clone()) is .None {
+            fail bpkg.core.AppError { kind: "not_found", message: "package \"${name_opt}\" is not installed globally" }
+        }
+        targets.push(name_opt.clone())
+    } else {
+        for p in state.packages.clone() {
+            targets.push(p.name.clone())
+        }
+    }
+    let results: Vec<GlobalInstallResult> = []
+    for n in targets {
+        let p: GlobalPackage = find_package(state.clone(), n.clone()) ?? fail bpkg.core.AppError { kind: "not_found", message: "package \"${n}\" is not installed globally" }
+        let r: GlobalInstallResult = if p.source == "git" && p.url.len() > 0u64 {
+            let ref_raw: str = if p.git_ref == "HEAD" { "".clone() } else { p.git_ref.clone() }
+            install_global_git(cfg.clone(), p.name.clone(), p.url.clone(), ref_raw, self_exe.clone(), false)?
+        } else {
+            install_global(cfg.clone(), n.clone(), "latest", self_exe.clone(), false)?
+        }
+        results.push(r)
+    }
+    results
+}
+
+pub fn global_exec(cfg: bpkg.config.Config, command: str, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let state: GlobalState = load_state(cfg.home.clone())?
+    let pair: (GlobalPackage, GlobalBin) = match find_bin(state.clone(), command.clone()) {
+        .Some(x) => x,
+        .None => fail bpkg.core.AppError { kind: "not_found", message: "command \"${command}\" is not installed globally (run `bpkg install -g PACKAGE`)" },
+    }
+    let pkg: GlobalPackage = pair.0
+    let bin: GlobalBin = pair.1
+    let dir: str = bpkg.core.path_join(cfg.home.clone(), pkg.dir.clone())
+    if !bpkg.core.fs_is_dir(dir.clone()) {
+        fail bpkg.core.AppError { kind: "not_found", message: "installed package ${pkg.name}@${pkg.version} is missing from ${dir}; reinstall it with `bpkg install -g ${pkg.name}`" }
+    }
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, bin.entry.clone())
+    std.sys.arg(mut cmd, "--")
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.in_dir(mut cmd, dir.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch {
+        _ => fail bpkg.core.AppError { kind: "io_error", message: "cannot run `blood` (is the Blood compiler on PATH?)" }
+    }
+    let out = child.close() catch {
+        _ => fail bpkg.core.AppError { kind: "io_error", message: "failed while waiting for `blood run ${bin.entry}`" }
+    }
+    match out.status {
+        .Code { code } => code,
+        _ => 1u8,
+    }
+}
+
+/// Runs a global command shim: derives the home from the executable location
+/// when possible so custom --home installs still find their state.
+pub fn dispatch_shim(command: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let home_override: str = "".clone()
+    let self_path: str = std.sys.Process.self_path() catch { _ => "".clone() }
+    if self_path.len() > 0u64 {
+        let sp: str = bpkg.core.clean_rel(self_path.clone())
+        if bpkg.core.path_dirname(sp.clone()) is .Some(bin_dir) {
+            if bpkg.core.path_dirname(bin_dir.clone()) is .Some(home) {
+                if bpkg.core.fs_exists(bpkg.config.global_state_path(home.clone())) {
+                    home_override = home.clone()
+                }
+            }
+        }
+    }
+    let g: bpkg.config.Globals = bpkg.config.Globals { home_override, registry_override: "".clone(), token_override: "".clone(), offline_flag: false, json: false, no_color: false }
+    let cfg: bpkg.config.Config = bpkg.config.load_config(g)?
+    global_exec(cfg, command, args)?
+}

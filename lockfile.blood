@@ -1,0 +1,253 @@
+namespace bpkg.lockfile
+
+pub struct LockedPackage {
+    pub name: str,
+    pub version: str,
+    pub source: str,       // "registry" | "path" | "git"
+    pub registry: str,
+    pub url: str,
+    pub git_ref: str,
+    pub commit: str,
+    pub path: str,         // project-relative path for path sources
+    pub integrity: str,    // archive hash for registry packages
+    pub hash: str,         // upstream content hash
+    pub vendor_hash: str,  // hash of the rewritten vendor directory
+    pub dependencies: Vec<str>,
+    pub dev: bool,
+}
+
+pub struct LockFile {
+    pub schema: u64,
+    pub root: str,
+    pub packages: Vec<LockedPackage>,
+}
+
+pub fn empty_lock(root: str) -> LockFile {
+    LockFile { schema: 1u64, root: root.clone(), packages: [] }
+}
+
+pub fn lock_path(dir: str) -> str {
+    bpkg.core.path_join(dir, "bloodpkg.lock")
+}
+
+pub fn find_locked(lock: LockFile, name: str) -> Option<LockedPackage> {
+    for p in lock.packages {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn sort_locked(mut pkgs: Vec<LockedPackage>) {
+    let n: u64 = pkgs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: LockedPackage = pkgs[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && pkgs[j.to_u64()].name > cur.name {
+            pkgs[j.to_u64() + 1u64] = pkgs[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        pkgs[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+fn locked_to_json(p: LockedPackage, indent: str) -> str {
+    let inner: str = "${indent}  "
+    let fields: Vec<str> = []
+    fields.push("\"name\": ${bpkg.core.json_quote(p.name)}")
+    fields.push("\"version\": ${bpkg.core.json_quote(p.version)}")
+    fields.push("\"source\": ${bpkg.core.json_quote(p.source)}")
+    if p.registry.len() > 0u64 {
+        fields.push("\"registry\": ${bpkg.core.json_quote(p.registry)}")
+    }
+    if p.url.len() > 0u64 {
+        fields.push("\"url\": ${bpkg.core.json_quote(p.url)}")
+    }
+    if p.git_ref.len() > 0u64 {
+        fields.push("\"ref\": ${bpkg.core.json_quote(p.git_ref)}")
+    }
+    if p.commit.len() > 0u64 {
+        fields.push("\"commit\": ${bpkg.core.json_quote(p.commit)}")
+    }
+    if p.path.len() > 0u64 {
+        fields.push("\"path\": ${bpkg.core.json_quote(p.path)}")
+    }
+    fields.push("\"integrity\": ${bpkg.core.json_quote(p.integrity)}")
+    fields.push("\"hash\": ${bpkg.core.json_quote(p.hash)}")
+    if p.vendor_hash.len() > 0u64 {
+        fields.push("\"vendorHash\": ${bpkg.core.json_quote(p.vendor_hash)}")
+    }
+    fields.push("\"dependencies\": ${bpkg.core.json_str_list(p.dependencies)}")
+    fields.push("\"dev\": ${if p.dev { "true" } else { "false" }}")
+    let out: str = "${indent}{\n"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push("${inner}${fields[i]}")
+        if i + 1u64 < fields.len() {
+            out.push(",")
+        }
+        out.push("\n")
+        i += 1u64
+    }
+    out.push("${indent}}")
+    out
+}
+
+pub fn lock_to_json(lock: LockFile) -> str {
+    let pkgs: Vec<LockedPackage> = lock.packages.clone()
+    sort_locked(mut pkgs)
+    let out: str = "{\n  \"schema\": 1,\n  \"root\": ${bpkg.core.json_quote(lock.root)},\n  \"packages\": ["
+    if pkgs.len() > 0u64 {
+        out.push("\n")
+        let i: u64 = 0u64
+        while i < pkgs.len() {
+            out.push(locked_to_json(pkgs[i].clone(), "    "))
+            if i + 1u64 < pkgs.len() {
+                out.push(",")
+            }
+            out.push("\n")
+            i += 1u64
+        }
+        out.push("  ")
+    }
+    out.push("]\n}\n")
+    out
+}
+
+fn parse_locked(v: std.json.Value) -> LockedPackage {
+    LockedPackage {
+        name: bpkg.core.jstr(v, "name"),
+        version: bpkg.core.jstr(v, "version"),
+        source: bpkg.core.jstr(v, "source"),
+        registry: bpkg.core.jstr(v, "registry"),
+        url: bpkg.core.jstr(v, "url"),
+        git_ref: bpkg.core.jstr(v, "ref"),
+        commit: bpkg.core.jstr(v, "commit"),
+        path: bpkg.core.jstr(v, "path"),
+        integrity: bpkg.core.jstr(v, "integrity"),
+        hash: bpkg.core.jstr(v, "hash"),
+        vendor_hash: bpkg.core.jstr(v, "vendorHash"),
+        dependencies: bpkg.core.jstr_list(v, "dependencies"),
+        dev: bpkg.core.jbool(v, "dev"),
+    }
+}
+
+pub fn parse_lock(text: str) -> LockFile fails { bpkg.core.AppError } {
+    let v: std.json.Value = bpkg.core.parse_json(text)?
+    let schema: u64 = bpkg.core.ju64(v, "schema")
+    if schema != 1u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "unsupported bloodpkg.lock schema ${schema}" }
+    }
+    let lock = LockFile { schema, root: bpkg.core.jstr(v, "root"), packages: [] }
+    for item in move bpkg.core.jlist(v, "packages") {
+        let p: LockedPackage = parse_locked(item)
+        if p.name.len() == 0u64 || p.version.len() == 0u64 || p.source.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "bloodpkg.lock contains an incomplete package entry" }
+        }
+        lock.packages.push(p)
+    }
+    sort_locked(mut lock.packages)
+    lock
+}
+
+pub fn load_lock(dir: str) -> Option<LockFile> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let path: str = lock_path(dir)
+    if !bpkg.core.fs_exists(path) {
+        return .None
+    }
+    let text: str = bpkg.core.fs_read_text(path)?
+    .Some(parse_lock(text)?)
+}
+
+pub fn save_lock(dir: str, lock: LockFile) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_write_atomic(lock_path(dir), lock_to_json(lock))?
+}
+
+/// Compares the resolved identity of two locked packages, ignoring content
+/// hashes and the computed dev flag.
+pub fn same_resolution(a: LockedPackage, b: LockedPackage) -> bool {
+    if a.name != b.name || a.version != b.version || a.source != b.source {
+        return false
+    }
+    if a.source == "registry" {
+        if a.registry != b.registry || a.integrity != b.integrity {
+            return false
+        }
+    }
+    if a.source == "path" {
+        if a.path != b.path {
+            return false
+        }
+    }
+    if a.source == "git" {
+        if a.url != b.url || a.commit != b.commit {
+            return false
+        }
+    }
+    let da: Vec<str> = a.dependencies.clone()
+    let db: Vec<str> = b.dependencies.clone()
+    sort_strings(mut da)
+    sort_strings(mut db)
+    if da.len() != db.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < da.len() {
+        if da[i] != db[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn sort_strings(mut items: Vec<str>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: str = items[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && items[j.to_u64()] > cur {
+            items[j.to_u64() + 1u64] = items[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        items[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+/// Returns the first package that differs between two locks, or None when
+/// both locks describe the same resolution.
+pub fn first_difference(a: LockFile, b: LockFile) -> Option<str> {
+    let ap: Vec<LockedPackage> = a.packages.clone()
+    let bp: Vec<LockedPackage> = b.packages.clone()
+    sort_locked(mut ap)
+    sort_locked(mut bp)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < ap.len() && j < bp.len() {
+        if ap[i].name == bp[j].name {
+            if !same_resolution(ap[i].clone(), bp[j].clone()) {
+                return .Some(ap[i].name.clone())
+            }
+            i += 1u64
+            j += 1u64
+        } else if ap[i].name < bp[j].name {
+            return .Some(ap[i].name.clone())
+        } else {
+            return .Some(bp[j].name.clone())
+        }
+    }
+    if i < ap.len() {
+        return .Some(ap[i].name.clone())
+    }
+    if j < bp.len() {
+        return .Some(bp[j].name.clone())
+    }
+    .None
+}

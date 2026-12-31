@@ -1,0 +1,113 @@
+namespace bpkg.registry
+
+fn body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => std.text.from_utf8_slice(b) ?? "",
+        _ => "",
+    }
+}
+
+fn test_pkg_zip(dir: str, name: str, version: str, dep_name: str, dep_range: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir, "package.blood"), "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n    entry: \"${name}.main\"\n}\n")?
+    let m = bpkg.manifest.default_manifest()
+    m.description = "a test package"
+    m.license = "MIT"
+    m.keywords = ["test", "demo"]
+    if dep_name.len() > 0u64 {
+        m.dependencies.push(bpkg.manifest.make_dependency(dep_name, dep_range)?)
+    }
+    bpkg.manifest.save_manifest(dir, m)?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir, "lib.blood"), "namespace ${name}\npub fn hello() -> str { \"hello from ${name}\" }\n")?
+    bpkg.archive.create_package_zip(dir, [])?
+}
+
+test "registry server in-process publish search download yank" {
+    provide { std.sys.Host } {
+        let root = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-regtest-${bpkg.core.random_hex(6)}")
+        let data = bpkg.core.path_join(root, "registry")
+        let prep = prepare_registry(data.clone(), "secret-token")?
+        assert prep.token == "secret-token" && !prep.token_created
+        let pkg = bpkg.core.path_join(root, "demo")
+        let zip_bytes = test_pkg_zip(pkg.clone(), "demo", "1.2.0", "", "")?
+        let b64 = std.enc.base64_str(zip_bytes, .Standard)
+        let body = "{\"archive\": ${bpkg.core.json_quote(b64)}}"
+        let auth_headers = "Authorization: Bearer secret-token\r\nContent-Type: application/json\r\n"
+        provide { ServerConfig.Live(data.clone(), prep.token.clone()), ServerApp } {
+            let health = http.call(.Get, "/api/v1/health")
+            assert health.status == 200u16 && body_text(health).contains("\"status\": \"ok\"")
+            let unauth = http.call(.Put, "/api/v1/packages/demo/1.2.0", "Content-Type: application/json\r\n", body.clone())
+            assert unauth.status == 401u16
+            let created = http.call(.Put, "/api/v1/packages/demo/1.2.0", auth_headers.clone(), body.clone())
+            assert created.status == 201u16
+            assert body_text(created.clone()).contains("\"integrity\": \"blake3-")
+            let dup = http.call(.Put, "/api/v1/packages/demo/1.2.0", auth_headers.clone(), body.clone())
+            assert dup.status == 409u16
+            let info = http.call(.Get, "/api/v1/packages/demo")
+            assert info.status == 200u16 && body_text(info.clone()).contains("\"latest\": \"1.2.0\"")
+            let missing = http.call(.Get, "/api/v1/packages/nope")
+            assert missing.status == 404u16
+            let dl = http.call(.Get, "/api/v1/packages/demo/1.2.0/download")
+            assert dl.status == 200u16
+            let dl_bytes: Vec<u8> = match dl.body { .Bytes(b) => b.clone(), _ => [] }
+            assert dl_bytes == zip_bytes
+            let search = http.call(.Get, "/api/v1/packages?q=test")
+            assert search.status == 200u16 && body_text(search.clone()).contains("\"name\": \"demo\"")
+            let me_ok = http.call(.Get, "/api/v1/users/me", "Authorization: Bearer secret-token\r\n")
+            assert me_ok.status == 200u16
+            let me_bad = http.call(.Get, "/api/v1/users/me", "Authorization: Bearer wrong\r\n")
+            assert me_bad.status == 401u16
+            let yank = http.call(.Post, "/api/v1/packages/demo/1.2.0/yank", "Authorization: Bearer secret-token\r\n")
+            assert yank.status == 200u16 && body_text(yank.clone()).contains("\"yanked\": true")
+            let unyank = http.call(.Delete, "/api/v1/packages/demo/1.2.0/yank", "Authorization: Bearer secret-token\r\n")
+            assert unyank.status == 200u16 && body_text(unyank.clone()).contains("\"yanked\": false")
+            // Version mismatch in archive is rejected.
+            let badpkg = bpkg.core.path_join(root, "bad")
+            let bad_zip = test_pkg_zip(badpkg.clone(), "other", "9.9.9", "", "")?
+            let bad_b64 = std.enc.base64_str(bad_zip, .Standard)
+            let bad_body = "{\"archive\": ${bpkg.core.json_quote(bad_b64)}}"
+            let bad_resp = http.call(.Put, "/api/v1/packages/other/1.0.0", auth_headers.clone(), bad_body)
+            assert bad_resp.status == 400u16
+        }
+        // Persistence across a fresh server instance.
+        let prep2 = prepare_registry(data.clone(), "")?
+        assert prep2.token == "secret-token" && !prep2.token_created
+        provide { ServerConfig.Live(data.clone(), prep2.token.clone()), ServerApp } {
+            let info = http.call(.Get, "/api/v1/packages/demo")
+            assert info.status == 200u16
+        }
+        bpkg.core.fs_remove_tree(root)?
+    }
+}
+
+test "registry generated token persists" {
+    provide { std.sys.Host } {
+        let root = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-regtok-${bpkg.core.random_hex(6)}")
+        let prep = prepare_registry(root.clone(), "")?
+        assert prep.token.len() == 64u64 && prep.token_created
+        let prep2 = prepare_registry(root.clone(), "")?
+        assert prep2.token == prep.token && !prep2.token_created
+        bpkg.core.fs_remove_tree(root)?
+    }
+}
+
+test "registry URL helpers and model JSON" {
+    assert normalize_registry_url("http://127.0.0.1:8787/")? == "http://127.0.0.1:8787"
+    assert normalize_registry_url("https://pkg.example.com/")? == "https://pkg.example.com"
+    let bad = normalize_registry_url("ftp://x") catch { _ => "" }
+    assert bad == ""
+    assert url_encode("a b&c") == "a%20b%26c"
+    assert url_decode("a%20b%26c") == "a b&c"
+    let m = VersionMeta {
+        name: "demo", version: "1.0.0", description: "desc", license: "MIT", authors: ["Ada"],
+        repository: "", homepage: "", keywords: ["k"], entry: "demo.main",
+        bin: [bpkg.manifest.BinEntry { command: "demo", entry: "demo.main" }],
+        dependencies: [bpkg.manifest.make_dependency("base", "^0.1.0")?], dev_dependencies: [],
+        scripts: [], blood: "", integrity: "blake3-abc", size: 12u64,
+        published_at: "2026-01-01T00:00:00Z", publisher: "admin", yanked: false,
+    }
+    let json_text = version_meta_to_json(m.clone())
+    let parsed = parse_version_meta(bpkg.core.parse_json(json_text))?
+    assert parsed.name == "demo" && parsed.version == "1.0.0" && parsed.dependencies[0].name == "base"
+    assert parsed.bin.len() == 1u64 && parsed.authors[0] == "Ada" && !parsed.yanked
+}

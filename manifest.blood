@@ -1,0 +1,1544 @@
+namespace bpkg.manifest
+
+pub struct Dependency {
+    pub name: str,
+    pub raw: str,
+    pub kind: str,        // "registry" | "path" | "git"
+    pub constraint: str,  // registry range, path, or git URL
+    pub git_ref: str,
+}
+
+pub struct BinEntry {
+    pub command: str,
+    pub entry: str,
+}
+
+pub struct ScriptEntry {
+    pub name: str,
+    pub command: str,
+}
+
+pub struct Manifest {
+    pub description: str,
+    pub license: str,
+    pub authors: Vec<str>,
+    pub repository: str,
+    pub homepage: str,
+    pub keywords: Vec<str>,
+    pub dependencies: Vec<Dependency>,
+    pub dev_dependencies: Vec<Dependency>,
+    pub bin: Vec<BinEntry>,
+    pub scripts: Vec<ScriptEntry>,
+    pub files: Vec<str>,
+    pub blood: str,
+}
+
+pub fn default_manifest() -> Manifest {
+    Manifest {
+        description: "",
+        license: "",
+        authors: [],
+        repository: "",
+        homepage: "",
+        keywords: [],
+        dependencies: [],
+        dev_dependencies: [],
+        bin: [],
+        scripts: [],
+        files: [],
+        blood: "",
+    }
+}
+
+pub fn manifest_path(dir: str) -> str {
+    bpkg.core.path_join(dir, "bloodpkg.json")
+}
+
+// ── dependency specs ────────────────────────────────────────────────────────
+
+fn valid_git_url(u: str) -> bool {
+    let rest: str = u.clone()
+    if bpkg.core.split_once(rest, "://") is .Some(pair) {
+        let scheme: str = bpkg.core.lower_ascii(pair.0)
+        if scheme == "file" {
+            return pair.1.len() > 0u64
+        }
+        if scheme == "https" || scheme == "http" || scheme == "ssh" || scheme == "git" {
+            return pair.1.len() > 0u64
+        }
+    }
+    false
+}
+
+fn valid_github_repo(repo: str) -> bool {
+    let parts: Vec<str> = repo.split("/")
+    if parts.len() != 2u64 {
+        return false
+    }
+    for p in parts {
+        if p.len() == 0u64 {
+            return false
+        }
+        for i in 0u64..p.len() {
+            let c: u8 = p.byte(i)
+            let ok: bool = bpkg.core.is_alpha_byte(c) || bpkg.core.is_digit_byte(c) || c == '_' || c == '-' || c == '.'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Parses a manifest dependency value into a normalized Dependency (without name).
+pub fn parse_dep_spec(raw: str) -> Dependency fails { bpkg.core.AppError } {
+    let t: str = raw.trim()
+    if t.starts_with("path:") {
+        let p: str = t[5u64..t.len()].trim().clone()
+        if p.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "path dependency is empty" }
+        }
+        return Dependency { name: "", raw: "path:${p}", kind: "path", constraint: p, git_ref: "" }
+    }
+    if t.starts_with("github:") {
+        let rest: str = t[7u64..t.len()].clone()
+        let repo: str = rest.clone()
+        let git_ref: str = ""
+        if bpkg.core.split_last(rest, "@") is .Some(pair) {
+            repo = pair.0
+            git_ref = pair.1
+        }
+        if !valid_github_repo(repo) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid github spec \"${raw}\" (expected github:owner/repo@ref)" }
+        }
+        let url: str = "https://github.com/${repo}.git"
+        let canonical: str = if git_ref.len() > 0u64 { "git:${url}#${git_ref}" } else { "git:${url}" }
+        return Dependency { name: "", raw: canonical, kind: "git", constraint: url, git_ref }
+    }
+    if t.starts_with("git:") || t.starts_with("git+") {
+        let rest: str = t.clone()
+        if rest.starts_with("git+") {
+            rest = rest[4u64..rest.len()].clone()
+        }
+        if rest.starts_with("git:") {
+            rest = rest[4u64..rest.len()].clone()
+        }
+        let url: str = rest.clone()
+        let git_ref: str = ""
+        if bpkg.core.split_last(rest, "#") is .Some(pair) {
+            url = pair.0
+            git_ref = pair.1
+        }
+        if !valid_git_url(url) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid git URL in \"${raw}\"" }
+        }
+        for i in 0u64..git_ref.len() {
+            if bpkg.core.is_space_byte(git_ref.byte(i)) {
+                fail bpkg.core.AppError { kind: "manifest_error", message: "invalid git ref in \"${raw}\"" }
+            }
+        }
+        let canonical: str = if git_ref.len() > 0u64 { "git:${url}#${git_ref}" } else { "git:${url}" }
+        return Dependency { name: "", raw: canonical, kind: "git", constraint: url, git_ref }
+    }
+    let c: str = if t.len() == 0u64 { "latest".clone() } else { t.clone() }
+    if !bpkg.versions.is_valid_constraint(c) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid version constraint \"${c}\"" }
+    }
+    Dependency { name: "", raw: c.clone(), kind: "registry", constraint: c, git_ref: "" }
+}
+
+pub fn make_dependency(name: str, raw: str) -> Dependency fails { bpkg.core.AppError } {
+    let d = parse_dep_spec(raw)?
+    d.name = name.clone()
+    if d.kind == "registry" {
+        if !bpkg.core.is_valid_registry_name(name) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid registry dependency name \"${name}\"" }
+        }
+    } else if !bpkg.core.is_valid_package_name(name) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid dependency name \"${name}\"" }
+    }
+    d
+}
+
+pub fn find_dep(deps: Vec<Dependency>, name: str) -> Option<Dependency> {
+    for d in deps {
+        if d.name == name {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_script(scripts: Vec<ScriptEntry>, name: str) -> Option<ScriptEntry> {
+    for s in scripts {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn manifest_find_dep(m: Manifest, name: str) -> Option<Dependency> {
+    if find_dep(m.dependencies, name) is .Some(d) {
+        return .Some(d)
+    }
+    find_dep(m.dev_dependencies, name)
+}
+
+fn validate_manifest(m: Manifest) -> Result<(), bpkg.core.AppError> {
+    for d in m.dependencies {
+        if find_dep(m.dev_dependencies, d.name) is .Some(_) {
+            return .Err(bpkg.core.app_error("manifest_error", "package \"${d.name}\" is listed in both dependencies and devDependencies"))
+        }
+    }
+    for b in m.bin {
+        if !bpkg.core.is_valid_bin_name(b.command) {
+            return .Err(bpkg.core.app_error("manifest_error", "invalid bin command name \"${b.command}\""))
+        }
+        if !bpkg.core.is_valid_entry(b.entry) {
+            return .Err(bpkg.core.app_error("manifest_error", "invalid bin entry \"${b.entry}\""))
+        }
+    }
+    if m.blood.len() > 0u64 && !bpkg.versions.is_valid_constraint(m.blood) {
+        return .Err(bpkg.core.app_error("manifest_error", "invalid blood compiler constraint \"${m.blood}\""))
+    }
+    for f in m.files {
+        let c: str = bpkg.core.clean_rel(f)
+        if bpkg.core.is_abs_path(f) || c == ".." || c.starts_with("../") {
+            return .Err(bpkg.core.app_error("manifest_error", "files pattern \"${f}\" must stay inside the package"))
+        }
+    }
+    .Ok(())
+}
+
+/// Loads bloodpkg.json. Returns (default manifest, false) when absent.
+pub fn load_manifest(dir: str) -> (Manifest, bool) needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let path: str = manifest_path(dir)
+    if !bpkg.core.fs_exists(path) {
+        return (default_manifest(), false)
+    }
+    let text: str = bpkg.core.fs_read_text(path)?
+    let v: std.json.Value = bpkg.core.parse_json(text)?
+    let m = default_manifest()
+    m.description = bpkg.core.jstr(v, "description")
+    m.license = bpkg.core.jstr(v, "license")
+    m.authors = bpkg.core.jstr_list(v, "authors")
+    m.repository = bpkg.core.jstr(v, "repository")
+    m.homepage = bpkg.core.jstr(v, "homepage")
+    m.keywords = bpkg.core.jstr_list(v, "keywords")
+    m.files = bpkg.core.jstr_list(v, "files")
+    m.blood = bpkg.core.jstr(v, "blood")
+    for (name, raw) in move bpkg.core.jstr_map(v, "dependencies") {
+        m.dependencies.push(make_dependency(name, raw)?)
+    }
+    for (name, raw) in move bpkg.core.jstr_map(v, "devDependencies") {
+        m.dev_dependencies.push(make_dependency(name, raw)?)
+    }
+    for (cmd, entry) in move bpkg.core.jstr_map(v, "bin") {
+        m.bin.push(BinEntry { command: cmd, entry })
+    }
+    for (name, command) in move bpkg.core.jstr_map(v, "scripts") {
+        if name.trim().len() == 0u64 || command.trim().len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "scripts must have non-empty names and commands" }
+        }
+        m.scripts.push(ScriptEntry { name, command })
+    }
+    sort_dependencies(mut m.dependencies)
+    sort_dependencies(mut m.dev_dependencies)
+    sort_bins(mut m.bin)
+    sort_scripts(mut m.scripts)
+    match validate_manifest(m.clone()) {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+    (m, true)
+}
+
+pub fn sort_dependencies(mut deps: Vec<Dependency>) {
+    let n: u64 = deps.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: Dependency = deps[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && deps[j.to_u64()].name > cur.name {
+            deps[j.to_u64() + 1u64] = deps[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        deps[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+pub fn sort_bins(mut bins: Vec<BinEntry>) {
+    let n: u64 = bins.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: BinEntry = bins[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && bins[j.to_u64()].command > cur.command {
+            bins[j.to_u64() + 1u64] = bins[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        bins[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+pub fn sort_scripts(mut scripts: Vec<ScriptEntry>) {
+    let n: u64 = scripts.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: ScriptEntry = scripts[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && scripts[j.to_u64()].name > cur.name {
+            scripts[j.to_u64() + 1u64] = scripts[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        scripts[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+pub fn sort_strings(mut items: Vec<str>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: str = items[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && items[j.to_u64()] > cur {
+            items[j.to_u64() + 1u64] = items[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        items[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+fn deps_to_pairs(deps: Vec<Dependency>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in deps {
+        out.push((d.name.clone(), d.raw.clone()))
+    }
+    out
+}
+
+fn bins_to_pairs(bins: Vec<BinEntry>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in bins {
+        out.push((b.command.clone(), b.entry.clone()))
+    }
+    out
+}
+
+fn scripts_to_pairs(scripts: Vec<ScriptEntry>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in scripts {
+        out.push((s.name.clone(), s.command.clone()))
+    }
+    out
+}
+
+/// Serializes a manifest as stable, pretty-printed bloodpkg.json.
+pub fn manifest_to_json(m: Manifest) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"schema\": 1")
+    if m.description.len() > 0u64 {
+        fields.push("\"description\": ${bpkg.core.json_quote(m.description)}")
+    }
+    if m.license.len() > 0u64 {
+        fields.push("\"license\": ${bpkg.core.json_quote(m.license)}")
+    }
+    if m.authors.len() > 0u64 {
+        fields.push("\"authors\": ${bpkg.core.json_str_list(m.authors)}")
+    }
+    if m.repository.len() > 0u64 {
+        fields.push("\"repository\": ${bpkg.core.json_quote(m.repository)}")
+    }
+    if m.homepage.len() > 0u64 {
+        fields.push("\"homepage\": ${bpkg.core.json_quote(m.homepage)}")
+    }
+    if m.keywords.len() > 0u64 {
+        fields.push("\"keywords\": ${bpkg.core.json_str_list(m.keywords)}")
+    }
+    let prod: Vec<Dependency> = m.dependencies.clone()
+    let dev: Vec<Dependency> = m.dev_dependencies.clone()
+    sort_dependencies(mut prod)
+    sort_dependencies(mut dev)
+    if prod.len() > 0u64 {
+        fields.push("\"dependencies\": ${bpkg.core.json_str_map(deps_to_pairs(prod))}")
+    }
+    if dev.len() > 0u64 {
+        fields.push("\"devDependencies\": ${bpkg.core.json_str_map(deps_to_pairs(dev))}")
+    }
+    if m.bin.len() > 0u64 {
+        let bins: Vec<BinEntry> = m.bin.clone()
+        sort_bins(mut bins)
+        fields.push("\"bin\": ${bpkg.core.json_str_map(bins_to_pairs(bins))}")
+    }
+    if m.scripts.len() > 0u64 {
+        let scripts: Vec<ScriptEntry> = m.scripts.clone()
+        sort_scripts(mut scripts)
+        fields.push("\"scripts\": ${bpkg.core.json_str_map(scripts_to_pairs(scripts))}")
+    }
+    if m.files.len() > 0u64 {
+        fields.push("\"files\": ${bpkg.core.json_str_list(m.files)}")
+    }
+    if m.blood.len() > 0u64 {
+        fields.push("\"blood\": ${bpkg.core.json_quote(m.blood)}")
+    }
+    let out: str = "{\n"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push("  ")
+        out.push(fields[i].clone())
+        if i + 1u64 < fields.len() {
+            out.push(",")
+        }
+        out.push("\n")
+        i += 1u64
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn save_manifest(dir: str, m: Manifest) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    match validate_manifest(m.clone()) {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+    bpkg.core.fs_write_atomic(manifest_path(dir), manifest_to_json(m))?
+}
+
+pub fn add_manifest_dep(mut m: Manifest, dep: Dependency, dev: bool) fails { bpkg.core.AppError } {
+    if find_dep(m.dependencies, dep.name) is .Some(_) || find_dep(m.dev_dependencies, dep.name) is .Some(_) {
+        fail bpkg.core.AppError { kind: "already_exists", message: "dependency \"${dep.name}\" is already declared" }
+    }
+    if dev {
+        m.dev_dependencies.push(dep.clone())
+        sort_dependencies(mut m.dev_dependencies)
+    } else {
+        m.dependencies.push(dep.clone())
+        sort_dependencies(mut m.dependencies)
+    }
+}
+
+pub fn remove_manifest_dep(mut m: Manifest, name: str, dev_only: bool) -> bool {
+    let removed: bool = false
+    let prod: Vec<Dependency> = []
+    for d in m.dependencies {
+        if d.name == name && !dev_only {
+            removed = true
+        } else {
+            prod.push(d.clone())
+        }
+    }
+    m.dependencies = prod
+    let dev: Vec<Dependency> = []
+    for d in m.dev_dependencies {
+        if d.name == name {
+            removed = true
+        } else {
+            dev.push(d.clone())
+        }
+    }
+    m.dev_dependencies = dev
+    removed
+}
+
+// ── package.blood scanner and editor ────────────────────────────────────────
+
+pub struct FieldSpan {
+    pub name: str,
+    pub key_start: u64,
+    pub value_start: u64,
+    pub value_end: u64,
+    pub raw: str,
+}
+
+pub struct BlockLayout {
+    pub keyword_pos: u64,
+    pub open: u64,
+    pub close: u64,
+    pub fields: Vec<FieldSpan>,
+}
+
+pub struct BloodDep {
+    pub name: str,
+    pub source_kind: str, // "path" | "git" | "blood" | "name" | ""
+    pub path: str,
+    pub url: str,
+    pub tag: str,
+    pub branch: str,
+    pub rev: str,
+    pub sub_path: str,
+    pub raw: str,
+}
+
+pub struct PackageBlood {
+    pub name: str,
+    pub version: str,
+    pub entry: str,
+    pub deps: Vec<BloodDep>,
+    pub test_deps: Vec<BloodDep>,
+    pub has_deps: bool,
+    pub has_test_deps: bool,
+    pub source: str,
+}
+
+fn skip_trivia(src: str, start: u64) -> u64 {
+    let i: u64 = start
+    let n: u64 = src.len()
+    loop {
+        if i >= n {
+            break
+        }
+        let c: u8 = src.byte(i)
+        if bpkg.core.is_space_byte(c) {
+            i += 1u64
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            i += 2u64
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+fn skip_interp(src: str, start: u64) -> u64 fails { bpkg.core.AppError } {
+    let i: u64 = start
+    let depth: u64 = 1u64
+    let n: u64 = src.len()
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '"' {
+            i = skip_string(src, i)?
+            continue
+        }
+        if c == '{' {
+            depth += 1u64
+        } else if c == '}' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    fail bpkg.core.AppError { kind: "manifest_error", message: "unterminated string interpolation in package.blood" }
+}
+
+fn skip_string(src: str, start: u64) -> u64 fails { bpkg.core.AppError } {
+    let n: u64 = src.len()
+    if start >= n {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "unexpected end of package.blood" }
+    }
+    let c: u8 = src.byte(start)
+    // Raw string: r, zero or more '#', then '"'.
+    if c == 'r' || c == 'R' {
+        let j: u64 = start + 1u64
+        let hashes: u64 = 0u64
+        while j < n && src.byte(j) == '#' {
+            hashes += 1u64
+            j += 1u64
+        }
+        if j < n && src.byte(j) == '"' {
+            let k: u64 = j + 1u64
+            while k < n {
+                if src.byte(k) == '"' {
+                    let ok: bool = true
+                    let h: u64 = 0u64
+                    while h < hashes {
+                        if k + 1u64 + h >= n || src.byte(k + 1u64 + h) != '#' {
+                            ok = false
+                            break
+                        }
+                        h += 1u64
+                    }
+                    if ok {
+                        return k + 1u64 + hashes
+                    }
+                }
+                k += 1u64
+            }
+            fail bpkg.core.AppError { kind: "manifest_error", message: "unterminated raw string in package.blood" }
+        }
+    }
+    if c != '"' {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "expected a string in package.blood" }
+    }
+    if start + 2u64 < n && src.byte(start + 1u64) == '"' && src.byte(start + 2u64) == '"' {
+        let k: u64 = start + 3u64
+        while k + 2u64 < n {
+            if src.byte(k) == '"' && src.byte(k + 1u64) == '"' && src.byte(k + 2u64) == '"' {
+                return k + 3u64
+            }
+            k += 1u64
+        }
+        fail bpkg.core.AppError { kind: "manifest_error", message: "unterminated triple-quoted string in package.blood" }
+    }
+    let i: u64 = start + 1u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == '"' {
+            return i + 1u64
+        }
+        if b == '$' && i + 1u64 < n && src.byte(i + 1u64) == '{' {
+            i = skip_interp(src, i + 2u64)?
+            continue
+        }
+        i += 1u64
+    }
+    fail bpkg.core.AppError { kind: "manifest_error", message: "unterminated string in package.blood" }
+}
+
+fn find_matching_brace(src: str, open: u64) -> u64 fails { bpkg.core.AppError } {
+    let i: u64 = open
+    let n: u64 = src.len()
+    let depth: u64 = 0u64
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '"' || ((c == 'r' || c == 'R') && i + 1u64 < n && (src.byte(i + 1u64) == '"' || src.byte(i + 1u64) == '#')) {
+            let end = skip_string(src, i) catch { _ => { i += 1u64; continue } }
+            i = end
+            continue
+        }
+        if c == '{' {
+            depth += 1u64
+        } else if c == '}' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    fail bpkg.core.AppError { kind: "manifest_error", message: "unclosed '{' in package.blood" }
+}
+
+fn find_matching_bracket(src: str, open: u64) -> u64 fails { bpkg.core.AppError } {
+    let i: u64 = open
+    let n: u64 = src.len()
+    let depth: u64 = 0u64
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '"' || ((c == 'r' || c == 'R') && i + 1u64 < n && (src.byte(i + 1u64) == '"' || src.byte(i + 1u64) == '#')) {
+            let end = skip_string(src, i) catch { _ => { i += 1u64; continue } }
+            i = end
+            continue
+        }
+        if c == '[' {
+            depth += 1u64
+        } else if c == ']' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    fail bpkg.core.AppError { kind: "manifest_error", message: "unclosed '[' in package.blood" }
+}
+
+fn find_block(src: str, keyword: str) -> Option<(u64, u64, u64)> fails { bpkg.core.AppError } {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '"' || ((c == 'r' || c == 'R') && i + 1u64 < n && (src.byte(i + 1u64) == '"' || src.byte(i + 1u64) == '#')) {
+            let end = skip_string(src, i) catch { _ => { i += 1u64; continue } }
+            i = end
+            continue
+        }
+        if bpkg.core.is_ident_byte(c) && !bpkg.core.is_digit_byte(c) {
+            let start: u64 = i
+            while i < n && bpkg.core.is_ident_byte(src.byte(i)) {
+                i += 1u64
+            }
+            let word: str = src[start..i].clone()
+            if word == keyword {
+                let p: u64 = skip_trivia(src, i)
+                if p < n && src.byte(p) == '{' {
+                    let close: u64 = find_matching_brace(src, p)?
+                    return .Some((start, p, close))
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn scan_value_end(src: str, start: u64, close: u64) -> (u64, u64) fails { bpkg.core.AppError } {
+    let i: u64 = start
+    let last_end: u64 = start
+    let depth: u64 = 0u64
+    while i < close {
+        let c: u8 = src.byte(i)
+        if bpkg.core.is_space_byte(c) {
+            i += 1u64
+            continue
+        }
+        if c == '/' && i + 1u64 < close && src.byte(i + 1u64) == '/' {
+            while i < close && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '"' || ((c == 'r' || c == 'R') && i + 1u64 < close && (src.byte(i + 1u64) == '"' || src.byte(i + 1u64) == '#')) {
+            let end: u64 = skip_string(src, i)?
+            i = end
+            last_end = end
+            continue
+        }
+        if depth == 0u64 && c == ',' {
+            return (last_end, i + 1u64)
+        }
+        if depth == 0u64 && bpkg.core.is_ident_byte(c) && !bpkg.core.is_digit_byte(c) {
+            let j: u64 = i
+            while j < close && bpkg.core.is_ident_byte(src.byte(j)) {
+                j += 1u64
+            }
+            let k: u64 = skip_trivia(src, j)
+            if k < close && src.byte(k) == ':' {
+                return (last_end, i)
+            }
+            i = j
+            last_end = j
+            continue
+        }
+        if c == '{' || c == '[' || c == '(' {
+            depth += 1u64
+            i += 1u64
+            last_end = i
+            continue
+        }
+        if c == '}' || c == ']' || c == ')' {
+            if depth == 0u64 {
+                if c == '}' {
+                    return (last_end, i)
+                }
+            } else {
+                depth -= 1u64
+                i += 1u64
+                last_end = i
+                continue
+            }
+        }
+        i += 1u64
+        last_end = i
+    }
+    (last_end, i)
+}
+
+fn parse_fields_in_range(src: str, open: u64, close: u64) -> Vec<FieldSpan> fails { bpkg.core.AppError } {
+    let fields: Vec<FieldSpan> = []
+    let pos: u64 = skip_trivia(src, open + 1u64)
+    while pos < close {
+        if src.byte(pos) == '}' {
+            break
+        }
+        if src.byte(pos) == ',' {
+            pos = skip_trivia(src, pos + 1u64)
+            continue
+        }
+        if !bpkg.core.is_ident_byte(src.byte(pos)) || bpkg.core.is_digit_byte(src.byte(pos)) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "expected a field name in package.blood at byte ${pos}" }
+        }
+        let key_start: u64 = pos
+        while pos < close && bpkg.core.is_ident_byte(src.byte(pos)) {
+            pos += 1u64
+        }
+        let name: str = src[key_start..pos].clone()
+        let colon: u64 = skip_trivia(src, pos)
+        if colon >= close || src.byte(colon) != ':' {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "expected ':' after field \"${name}\" in package.blood" }
+        }
+        let value_start: u64 = skip_trivia(src, colon + 1u64)
+        let ends = scan_value_end(src, value_start, close)?
+        let value_end: u64 = ends.0
+        let raw: str = src[value_start..value_end].trim().clone()
+        fields.push(FieldSpan { name, key_start, value_start, value_end, raw })
+        pos = skip_trivia(src, ends.1)
+    }
+    fields
+}
+
+fn parse_layout(src: str, keyword: str) -> BlockLayout fails { bpkg.core.AppError } {
+    let block = find_block(src, keyword) catch { _ => fail bpkg.core.AppError { kind: "manifest_error", message: "invalid ${keyword} block in package.blood" } }
+    if block is .None {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "no ${keyword} { ... } block found" }
+    }
+    let triple: (u64, u64, u64) = match block {
+        .Some(t) => t,
+        .None => fail bpkg.core.AppError { kind: "manifest_error", message: "no ${keyword} { ... } block found" },
+    }
+    let fields = parse_fields_in_range(src, triple.1, triple.2)?
+    BlockLayout { keyword_pos: triple.0, open: triple.1, close: triple.2, fields }
+}
+
+fn find_field(layout: BlockLayout, name: str) -> Option<FieldSpan> {
+    for f in layout.fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+pub fn unquote_blood_string(raw: str) -> str fails { bpkg.core.AppError } {
+    let s: str = raw.trim()
+    if s.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "empty string literal in package.blood" }
+    }
+    let c0: u8 = s.byte(0u64)
+    if c0 == 'r' || c0 == 'R' {
+        let j: u64 = 1u64
+        let hashes: u64 = 0u64
+        while j < s.len() && s.byte(j) == '#' {
+            hashes += 1u64
+            j += 1u64
+        }
+        if j < s.len() && s.byte(j) == '"' {
+            let closing: str = "\"${bpkg.core.repeat_str("#", hashes)}"
+            if bpkg.core.split_once(s[j + 1u64..s.len()].clone(), closing) is .Some(pair) {
+                return pair.0
+            }
+        }
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid raw string literal in package.blood" }
+    }
+    if c0 != '"' {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "expected a string literal in package.blood, got ${raw}" }
+    }
+    let end: u64 = skip_string(s, 0u64)?
+    if end != s.len() {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "expected a single string literal in package.blood" }
+    }
+    if s.starts_with("\"\"\"") {
+        return s[3u64..s.len() - 3u64].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i + 1u64 < s.len() {
+        let b: u8 = s.byte(i)
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i + 1u64 >= s.len() {
+            break
+        }
+        let e: u8 = s.byte(i)
+        if e == 'n' {
+            out.push_byte('\n')
+        } else if e == 'r' {
+            out.push_byte('\r')
+        } else if e == 't' {
+            out.push_byte('\t')
+        } else if e == '0' {
+            out.push_byte(0u8)
+        } else {
+            out.push_byte(e)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { _ => fail bpkg.core.AppError { kind: "manifest_error", message: "invalid UTF-8 in package.blood string" } }
+}
+
+fn field_string(src: str, f: Option<FieldSpan>) -> str fails { bpkg.core.AppError } {
+    match f {
+        .Some(x) => unquote_blood_string(x.raw)?,
+        .None => "",
+    }
+}
+
+fn parse_dep_source(src: str, f: FieldSpan, mut dep: BloodDep) fails { bpkg.core.AppError } {
+    let raw: str = f.raw.trim().clone()
+    if raw.len() == 0u64 {
+        return
+    }
+    if raw.byte(0u64) != '.' {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "unsupported Dep source \"${raw}\"" }
+    }
+    let j: u64 = f.value_start
+    while j < f.value_end && bpkg.core.is_space_byte(src.byte(j)) {
+        j += 1u64
+    }
+    j += 1u64
+    let ks: u64 = j
+    while j < f.value_end && bpkg.core.is_ident_byte(src.byte(j)) {
+        j += 1u64
+    }
+    let kind: str = bpkg.core.lower_ascii(src[ks..j].clone())
+    dep.source_kind = kind.clone()
+    let brace: u64 = skip_trivia(src, j)
+    if brace >= f.value_end || src.byte(brace) != '{' {
+        return
+    }
+    let end_brace: u64 = find_matching_brace(src, brace)?
+    let fields = parse_fields_in_range(src, brace, end_brace)?
+    for ff in fields {
+        let val: str = unquote_blood_string(ff.raw)?
+        if ff.name == "path" {
+            if kind == "path" {
+                dep.path = val
+            } else {
+                dep.sub_path = val
+            }
+        } else if ff.name == "url" {
+            dep.url = val
+        } else if ff.name == "tag" {
+            dep.tag = val
+        } else if ff.name == "branch" {
+            dep.branch = val
+        } else if ff.name == "rev" {
+            dep.rev = val
+        }
+    }
+}
+
+fn parse_dep_array(src: str, f: Option<FieldSpan>) -> Vec<BloodDep> fails { bpkg.core.AppError } {
+    let out: Vec<BloodDep> = []
+    if f is .None {
+        return out
+    }
+    let field: FieldSpan = f ?? fail bpkg.core.AppError { kind: "manifest_error", message: "internal dependency span error" }
+    let raw: str = field.raw.trim().clone()
+    if !raw.starts_with("[") {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "field ${field.name}: expected an array" }
+    }
+    let open: u64 = field.value_start
+    while open < field.value_end && src.byte(open) != '[' {
+        open += 1u64
+    }
+    let close: u64 = find_matching_bracket(src, open)?
+    let i: u64 = open + 1u64
+    while i < close {
+        i = skip_trivia(src, i)
+        if i >= close {
+            break
+        }
+        if src.byte(i) == ',' {
+            i += 1u64
+            continue
+        }
+        if !bpkg.core.is_ident_byte(src.byte(i)) || bpkg.core.is_digit_byte(src.byte(i)) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "field ${field.name}: unexpected character in dependency list" }
+        }
+        let start: u64 = i
+        while i < close && bpkg.core.is_ident_byte(src.byte(i)) {
+            i += 1u64
+        }
+        let word: str = src[start..i].clone()
+        if word != "Dep" {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "field ${field.name}: expected Dep { ... }, got ${word}" }
+        }
+        let brace: u64 = skip_trivia(src, i)
+        if brace >= close || src.byte(brace) != '{' {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "field ${field.name}: expected '{' after Dep" }
+        }
+        let end_brace: u64 = find_matching_brace(src, brace)?
+        let dep_fields = parse_fields_in_range(src, brace, end_brace)?
+        let dep = BloodDep {
+            name: "", source_kind: "", path: "", url: "", tag: "", branch: "", rev: "", sub_path: "",
+            raw: src[start..end_brace + 1u64].trim().clone(),
+        }
+        for df in dep_fields {
+            if df.name == "name" {
+                dep.name = unquote_blood_string(df.raw)?
+            } else if df.name == "source" {
+                parse_dep_source(src, df, mut dep)?
+            }
+        }
+        if dep.name.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "field ${field.name}: Dep is missing name" }
+        }
+        out.push(dep)
+        i = skip_trivia(src, end_brace + 1u64)
+    }
+    out
+}
+
+pub fn parse_blood_package(src: str) -> PackageBlood fails { bpkg.core.AppError } {
+    let layout = parse_layout(src, "Package")?
+    let bp = PackageBlood {
+        name: "", version: "", entry: "",
+        deps: [], test_deps: [], has_deps: false, has_test_deps: false,
+        source: src.clone(),
+    }
+    bp.name = field_string(src, find_field(layout, "name"))?
+    bp.version = field_string(src, find_field(layout, "version"))?
+    bp.entry = field_string(src, find_field(layout, "entry"))?
+    let df = find_field(layout, "deps")
+    if df is .Some(_) {
+        bp.has_deps = true
+    }
+    bp.deps = parse_dep_array(src, df)?
+    let tf = find_field(layout, "test_deps")
+    if tf is .Some(_) {
+        bp.has_test_deps = true
+    }
+    bp.test_deps = parse_dep_array(src, tf)?
+    bp
+}
+
+pub fn load_blood_package(path: str) -> PackageBlood needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let src: str = bpkg.core.fs_read_text(path)?
+    parse_blood_package(src)?
+}
+
+// ── package.blood rewriting ─────────────────────────────────────────────────
+
+fn is_root_managed_dep(d: BloodDep) -> bool {
+    d.source_kind == "path" && bpkg.core.clean_rel(d.path) == bpkg.core.clean_rel(".bloodpkg/deps/${d.name}")
+}
+
+fn is_vendor_managed_dep(d: BloodDep) -> bool {
+    if d.source_kind != "path" {
+        return false
+    }
+    let c: str = bpkg.core.clean_rel(d.path)
+    if c.starts_with(".bloodpkg/deps/") {
+        return true
+    }
+    if c.starts_with("../") {
+        let rest: str = c[3u64..c.len()].clone()
+        return !rest.contains("/")
+    }
+    false
+}
+
+fn format_dep_field(name: str, entries: Vec<str>, indent: str) -> str {
+    let out: str = "${name}: [\n"
+    let i: u64 = 0u64
+    while i < entries.len() {
+        out.push("${indent}    ")
+        out.push(entries[i].clone())
+        if i + 1u64 < entries.len() {
+            out.push(",")
+        }
+        out.push("\n")
+        i += 1u64
+    }
+    out.push("${indent}]")
+    out
+}
+
+fn line_start(src: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    while i > 0u64 {
+        if src.byte(i - 1u64) == '\n' {
+            return i
+        }
+        i -= 1u64
+    }
+    0u64
+}
+
+fn line_indent_before(src: str, pos: u64) -> Option<str> {
+    let start: u64 = line_start(src, pos)
+    let prefix: str = src[start..pos].clone()
+    for i in 0u64..prefix.len() {
+        let c: u8 = prefix.byte(i)
+        if c != ' ' && c != '\t' {
+            return .None
+        }
+    }
+    .Some(prefix)
+}
+
+fn field_indent(src: str, layout: BlockLayout) -> str {
+    for f in layout.fields {
+        if line_indent_before(src, f.key_start) is .Some(ind) {
+            return ind
+        }
+    }
+    let base: str = line_indent_before(src, layout.keyword_pos) ?? ""
+    "${base}    "
+}
+
+fn close_brace_indent(src: str, layout: BlockLayout) -> str {
+    if line_indent_before(src, layout.close) is .Some(ind) {
+        return ind
+    }
+    line_indent_before(src, layout.keyword_pos) ?? ""
+}
+
+fn close_insert_pos(src: str, layout: BlockLayout) -> u64 {
+    let start: u64 = line_start(src, layout.close)
+    if src[start..layout.close].trim().len() == 0u64 {
+        return start
+    }
+    layout.close
+}
+
+fn removal_range(src: str, key_start: u64, value_end: u64) -> (u64, u64) {
+    let start: u64 = key_start
+    let ls: u64 = line_start(src, key_start)
+    if src[ls..key_start].trim().len() == 0u64 {
+        start = ls
+    }
+    let end: u64 = value_end
+    let j: u64 = end
+    while j < src.len() && (src.byte(j) == ' ' || src.byte(j) == '\t' || src.byte(j) == '\r') {
+        j += 1u64
+    }
+    if j < src.len() && src.byte(j) == '\n' {
+        end = j + 1u64
+    }
+    (start, end)
+}
+
+struct Edit {
+    start: u64,
+    end: u64,
+    text: str,
+}
+
+fn splice(src: str, start: u64, end: u64, text: str) -> str {
+    "${src[0..start]}${text}${src[end..src.len()]}"
+}
+
+fn apply_dep_rewrite(src: str, layout: BlockLayout, deps_entries: Vec<str>, test_entries: Vec<str>, has_deps: bool, has_test_deps: bool) -> str fails { bpkg.core.AppError } {
+    let edits: Vec<Edit> = []
+    let insertions: Vec<str> = []
+    let indent: str = field_indent(src, layout)
+    let brace_indent: str = close_brace_indent(src, layout)
+
+    let f_deps = find_field(layout.clone(), "deps")
+    if deps_entries.len() == 0u64 {
+        if has_deps && f_deps is .Some(ff) {
+            let range = removal_range(src, ff.key_start, ff.value_end)
+            edits.push(Edit { start: range.0, end: range.1, text: "" })
+        }
+    } else if f_deps is .Some(ff) {
+        let fi: str = line_indent_before(src, ff.key_start) ?? indent.clone()
+        edits.push(Edit { start: ff.key_start, end: ff.value_end, text: format_dep_field("deps", deps_entries.clone(), fi) })
+    } else {
+        insertions.push("${indent}${format_dep_field("deps", deps_entries.clone(), indent.clone())}")
+    }
+
+    let f_test = find_field(layout.clone(), "test_deps")
+    if test_entries.len() == 0u64 {
+        if has_test_deps && f_test is .Some(ff) {
+            let range = removal_range(src, ff.key_start, ff.value_end)
+            edits.push(Edit { start: range.0, end: range.1, text: "" })
+        }
+    } else if f_test is .Some(ff) {
+        let fi: str = line_indent_before(src, ff.key_start) ?? indent.clone()
+        edits.push(Edit { start: ff.key_start, end: ff.value_end, text: format_dep_field("test_deps", test_entries.clone(), fi) })
+    } else {
+        insertions.push("${indent}${format_dep_field("test_deps", test_entries.clone(), indent.clone())}")
+    }
+
+    if edits.len() == 0u64 && insertions.len() == 0u64 {
+        return src.clone()
+    }
+    let out: str = src.clone()
+    if insertions.len() > 0u64 {
+        let pos: u64 = close_insert_pos(src, layout.clone())
+        let combined: str = ""
+        for ins in insertions {
+            combined.push(ins)
+            combined.push("\n")
+        }
+        if pos == layout.close {
+            combined = "\n${combined}${brace_indent}"
+        }
+        out = splice(out, pos, pos, combined)
+    }
+    // Apply edits in descending start order; simple selection of the next edit.
+    let applied: Vec<bool> = Vec.filled<bool>(edits.len(), false)
+    let remaining: u64 = edits.len()
+    while remaining > 0u64 {
+        let best: u64 = 0u64
+        let best_start: i64 = -1i64
+        let k: u64 = 0u64
+        while k < edits.len() {
+            if !applied[k] {
+                let s: i64 = edits[k].start.to_i64()
+                if s > best_start {
+                    best_start = s
+                    best = k
+                }
+            }
+            k += 1u64
+        }
+        applied[best] = true
+        remaining -= 1u64
+        out = splice(out, edits[best].start, edits[best].end, edits[best].text.clone())
+    }
+    // Validate the rewritten package.blood still parses.
+    let _ = parse_blood_package(out.clone())?
+    out
+}
+
+/// Updates a project's package.blood with managed `.bloodpkg/deps/*` paths for
+/// direct dependencies and dev dependencies, preserving other fields and
+/// unmanaged native deps.
+fn name_in_list(names: Vec<str>, name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rewrite_project_deps(src: str, prod: Vec<str>, dev: Vec<str>) -> str fails { bpkg.core.AppError } {
+    let bp: PackageBlood = parse_blood_package(src)?
+    let layout: BlockLayout = parse_layout(src, "Package")?
+    let preserved: Vec<(str, str)> = []
+    for d in bp.deps.clone() {
+        if is_root_managed_dep(d.clone()) {
+            preserved.push((d.name.clone(), d.raw.clone()))
+        }
+    }
+    for d in bp.test_deps.clone() {
+        if is_root_managed_dep(d.clone()) {
+            preserved.push((d.name.clone(), d.raw.clone()))
+        }
+    }
+    let deps_entries: Vec<str> = []
+    for d in bp.deps.clone() {
+        if !is_root_managed_dep(d.clone()) && !name_in_list(prod.clone(), d.name.clone()) && !name_in_list(dev.clone(), d.name.clone()) {
+            deps_entries.push(d.raw.clone())
+        }
+    }
+    for name in prod.clone() {
+        let raw: str = "Dep { name: \"${name}\", source: .Path { path: \".bloodpkg/deps/${name}\" } }"
+        for (pn, pr) in preserved.clone() {
+            if pn == name {
+                raw = pr.clone()
+            }
+        }
+        deps_entries.push(raw)
+    }
+    let test_entries: Vec<str> = []
+    for d in bp.test_deps.clone() {
+        if !is_root_managed_dep(d.clone()) && !name_in_list(dev.clone(), d.name.clone()) && !name_in_list(prod.clone(), d.name.clone()) {
+            test_entries.push(d.raw.clone())
+        }
+    }
+    for name in dev.clone() {
+        let raw: str = "Dep { name: \"${name}\", source: .Path { path: \".bloodpkg/deps/${name}\" } }"
+        for (pn, pr) in preserved.clone() {
+            if pn == name {
+                raw = pr.clone()
+            }
+        }
+        test_entries.push(raw)
+    }
+    apply_dep_rewrite(src, layout, deps_entries, test_entries, bp.has_deps, bp.has_test_deps)?
+}
+
+/// Updates a vendored dependency's package.blood so it references sibling
+/// packages via `../<name>` and drops dev-only test_deps.
+pub fn rewrite_vendored_deps(src: str, dep_names: Vec<str>) -> str fails { bpkg.core.AppError } {
+    let bp: PackageBlood = parse_blood_package(src)?
+    let layout: BlockLayout = parse_layout(src, "Package")?
+    let deps_entries: Vec<str> = []
+    for d in bp.deps.clone() {
+        if !is_vendor_managed_dep(d.clone()) && !name_in_list(dep_names.clone(), d.name.clone()) {
+            deps_entries.push(d.raw.clone())
+        }
+    }
+    for name in dep_names {
+        deps_entries.push("Dep { name: \"${name}\", source: .Path { path: \"../${name}\" } }")
+    }
+    apply_dep_rewrite(src, layout, deps_entries, [], bp.has_deps, bp.has_test_deps)?
+}
+
+fn line_start_at(src: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    while i > 0u64 && src.byte(i - 1u64) != '\n' {
+        i -= 1u64
+    }
+    i
+}
+
+fn line_end_after(src: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < src.len() && src.byte(i) != '\n' {
+        i += 1u64
+    }
+    if i < src.len() {
+        i + 1u64
+    } else {
+        i
+    }
+}
+
+fn only_spaces(src: str, start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if !bpkg.core.is_space_byte(src.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Removes the Package entry field, turning a vendored executable package into
+/// a library member.
+pub fn strip_package_entry(src: str) -> str fails { bpkg.core.AppError } {
+    let layout: BlockLayout = parse_layout(src.clone(), "Package")?
+    let f_opt = find_field(layout.clone(), "entry")
+    let f: FieldSpan = match f_opt {
+        .Some(x) => x,
+        .None => return src.clone(),
+    }
+    let ls: u64 = line_start_at(src.clone(), f.key_start)
+    let le: u64 = line_end_after(src.clone(), f.value_end)
+    let before_ok: bool = only_spaces(src.clone(), ls, f.key_start)
+    let out: str = src.clone()
+    if before_ok {
+        out = splice(src.clone(), ls, le, "")
+    } else {
+        let s: u64 = f.key_start
+        let e: u64 = f.value_end
+        let k: u64 = e
+        while k < src.len() && bpkg.core.is_space_byte(src.byte(k)) {
+            k += 1u64
+        }
+        if k < src.len() && src.byte(k) == ',' {
+            e = k + 1u64
+            out = splice(src.clone(), s, e, "")
+        } else {
+            let p: u64 = s
+            while p > 0u64 && bpkg.core.is_space_byte(src.byte(p - 1u64)) {
+                p -= 1u64
+            }
+            if p > 0u64 && src.byte(p - 1u64) == ',' {
+                out = splice(src.clone(), p - 1u64, e, "")
+            } else {
+                out = splice(src.clone(), s, e, "")
+            }
+        }
+    }
+    let _ = parse_blood_package(out.clone())?
+    out
+}
+
+// ── workspace.blood ─────────────────────────────────────────────────────────
+
+pub struct WorkspaceBlood {
+    pub members: Vec<str>,
+}
+
+pub fn parse_workspace(src: str) -> WorkspaceBlood fails { bpkg.core.AppError } {
+    let layout: BlockLayout = parse_layout(src, "Workspace")?
+    let members: Vec<str> = []
+    let mf = find_field(layout, "members")
+    if mf is .Some(f) {
+        let raw: str = f.raw.trim().clone()
+        if !raw.starts_with("[") {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "workspace members: expected an array" }
+        }
+        let open: u64 = f.value_start
+        while open < f.value_end && src.byte(open) != '[' {
+            open += 1u64
+        }
+        let close: u64 = find_matching_bracket(src, open)?
+        let i: u64 = open + 1u64
+        while i < close {
+            i = skip_trivia(src, i)
+            if i >= close {
+                break
+            }
+            if src.byte(i) == ',' {
+                i += 1u64
+                continue
+            }
+            let c: u8 = src.byte(i)
+            if c != '"' && c != 'r' && c != 'R' {
+                fail bpkg.core.AppError { kind: "manifest_error", message: "workspace members: expected a string" }
+            }
+            let end: u64 = skip_string(src, i)?
+            members.push(unquote_blood_string(src[i..end].clone())?)
+            i = end
+        }
+    }
+    WorkspaceBlood { members }
+}
+
+pub fn load_workspace(path: str) -> WorkspaceBlood needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    parse_workspace(bpkg.core.fs_read_text(path)?)?
+}
+
+fn format_string_array(items: Vec<str>, indent: str) -> str {
+    if items.len() == 0u64 {
+        return "[]".clone()
+    }
+    let out: str = "[\n"
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push("${indent}    ")
+        out.push(bpkg.core.json_quote(items[i].clone()))
+        if i + 1u64 < items.len() {
+            out.push(",")
+        }
+        out.push("\n")
+        i += 1u64
+    }
+    out.push("${indent}]")
+    out
+}
+
+pub fn workspace_member_pattern(pkg_rel: str) -> str {
+    let rel: str = bpkg.core.clean_rel(pkg_rel)
+    if rel == "." || rel.len() == 0u64 {
+        return ".bloodpkg/deps/*".clone()
+    }
+    "${rel}/.bloodpkg/deps/*"
+}
+
+/// Ensures workspace.blood at path contains add_pattern. Creates the file with
+/// new_members + add_pattern when missing.
+pub fn ensure_workspace_file(path: str, new_members: Vec<str>, add_pattern: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    if !bpkg.core.fs_exists(path) {
+        let members: Vec<str> = new_members.clone()
+        if !members.contains(add_pattern) {
+            members.push(add_pattern.clone())
+        }
+        let text: str = "Workspace {\n    members: ${format_string_array(members, "    ")}\n}\n"
+        bpkg.core.fs_write_atomic(path, text)?
+        return true
+    }
+    let src: str = bpkg.core.fs_read_text(path)?
+    let ws: WorkspaceBlood = parse_workspace(src)?
+    if ws.members.contains(add_pattern) {
+        return false
+    }
+    let members: Vec<str> = ws.members.clone()
+    members.push(add_pattern.clone())
+    let layout: BlockLayout = parse_layout(src, "Workspace")?
+    let indent: str = field_indent(src, layout.clone())
+    let brace_indent: str = close_brace_indent(src, layout.clone())
+    let f = find_field(layout.clone(), "members")
+    let out: str = src.clone()
+    if f is .Some(ff) {
+        let fi: str = line_indent_before(src, ff.key_start) ?? indent.clone()
+        out = splice(src.clone(), ff.key_start, ff.value_end, "members: ${format_string_array(members, fi)}")
+    } else {
+        let pos: u64 = close_insert_pos(src, layout.clone())
+        let text: str = "${indent}members: ${format_string_array(members, indent.clone())}\n"
+        if pos == layout.close {
+            out = splice(src.clone(), pos, pos, "\n${text}${brace_indent}")
+        } else {
+            out = splice(src.clone(), pos, pos, text)
+        }
+    }
+    let _ = parse_workspace(out.clone())?
+    bpkg.core.fs_write_atomic(path, out)?
+    true
+}
+
+// ── package directory loading ───────────────────────────────────────────────
+
+pub struct PackageSpec {
+    pub dir: str,
+    pub name: str,
+    pub version: str,
+    pub entry: str,
+    pub manifest: Manifest,
+    pub manifest_exists: bool,
+    pub dependencies: Vec<Dependency>,
+    pub dev_dependencies: Vec<Dependency>,
+    pub bin: Vec<BinEntry>,
+    pub blood: PackageBlood,
+}
+
+pub fn effective_bin(name: str, entry: str, m: Manifest) -> Vec<BinEntry> {
+    if m.bin.len() > 0u64 {
+        return m.bin.clone()
+    }
+    if entry.len() > 0u64 {
+        return [BinEntry { command: name.clone(), entry: entry.clone() }]
+    }
+    []
+}
+
+pub fn load_package_spec(dir: str) -> PackageSpec needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let pb_path: str = bpkg.core.path_join(dir, "package.blood")
+    if !bpkg.core.fs_exists(pb_path) {
+        fail bpkg.core.AppError { kind: "no_project", message: "no package.blood found in ${dir}" }
+    }
+    let bp: PackageBlood = load_blood_package(pb_path)?
+    if bp.name.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package.blood is missing required field 'name'" }
+    }
+    if !bpkg.core.is_valid_package_name(bp.name) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid Blood package name \"${bp.name}\"" }
+    }
+    if bp.entry.len() > 0u64 && !bpkg.core.is_valid_entry(bp.entry) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package.blood entry \"${bp.entry}\"" }
+    }
+    if bp.version.len() > 0u64 {
+        let _ = bpkg.versions.parse_version_strict(bp.version)?
+    }
+    let loaded = load_manifest(dir)?
+    let m: Manifest = loaded.0
+    let exists: bool = loaded.1
+    let bin: Vec<BinEntry> = effective_bin(bp.name, bp.entry, m.clone())
+    for b in bin.clone() {
+        if !bpkg.core.is_valid_bin_name(b.command) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid bin command \"${b.command}\"" }
+        }
+        if !bpkg.core.is_valid_entry(b.entry) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid bin entry \"${b.entry}\"" }
+        }
+    }
+    PackageSpec {
+        dir: dir.clone(),
+        name: bp.name.clone(),
+        version: bp.version.clone(),
+        entry: bp.entry.clone(),
+        manifest: m.clone(),
+        manifest_exists: exists,
+        dependencies: m.dependencies.clone(),
+        dev_dependencies: m.dev_dependencies.clone(),
+        bin,
+        blood: bp,
+    }
+}

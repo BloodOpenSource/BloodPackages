@@ -1,0 +1,173 @@
+namespace bpkg.cli
+
+pub struct ParsedCli {
+    pub globals: bpkg.config.Globals,
+    pub command: str,
+    pub rest: Vec<str>,
+}
+
+fn consume_global(args: Vec<str>, i: u64, mut g: bpkg.config.Globals) -> Option<u64> fails { bpkg.core.AppError } {
+    let a: str = args[i].clone()
+    if a == "--offline" {
+        g.offline_flag = true
+        return .Some(1u64)
+    }
+    if a == "--json" {
+        g.json = true
+        return .Some(1u64)
+    }
+    if a == "--no-color" {
+        g.no_color = true
+        return .Some(1u64)
+    }
+    if bpkg.core.split_once(a.clone(), "=") is .Some(pair) {
+        let name: str = pair.0.clone()
+        let val: str = pair.1.clone()
+        if name == "--registry" {
+            g.registry_override = val.trim().clone()
+            return .Some(1u64)
+        }
+        if name == "--home" {
+            g.home_override = val.trim().clone()
+            return .Some(1u64)
+        }
+        if name == "--token" {
+            g.token_override = val.trim().clone()
+            return .Some(1u64)
+        }
+        return .None
+    }
+    if a == "--registry" || a == "--home" || a == "--token" {
+        if i + 1u64 >= args.len() {
+            fail bpkg.core.AppError { kind: "usage", message: "option ${a} requires a value" }
+        }
+        let val: str = args[i + 1u64].clone()
+        if a == "--registry" {
+            g.registry_override = val.trim().clone()
+        } else if a == "--home" {
+            g.home_override = val.trim().clone()
+        } else {
+            g.token_override = val.trim().clone()
+        }
+        return .Some(2u64)
+    }
+    .None
+}
+
+pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { bpkg.core.AppError } {
+    let g: bpkg.config.Globals = bpkg.config.default_globals()
+    let cmd: str = "".clone()
+    let rest: Vec<str> = []
+    let seen_cmd: bool = false
+    let pass_all: bool = false
+    let run_wait_script: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if !seen_cmd {
+            if a == "--help" || a == "-h" {
+                cmd = "help".clone()
+                seen_cmd = true
+                i += 1u64
+                continue
+            }
+            if a == "--version" || a == "-V" {
+                cmd = "version".clone()
+                seen_cmd = true
+                i += 1u64
+                continue
+            }
+            if a == "--" {
+                i += 1u64
+                continue
+            }
+            match consume_global(args.clone(), i, mut g)? {
+                .Some(n) => {
+                    i += n
+                    continue
+                }
+                .None => {}
+            }
+            cmd = a.clone()
+            seen_cmd = true
+            i += 1u64
+            if cmd == "exec" {
+                pass_all = true
+            }
+            if cmd == "run" {
+                run_wait_script = true
+            }
+            continue
+        }
+        if pass_all {
+            rest.push(a.clone())
+            i += 1u64
+            continue
+        }
+        if cmd == "registry" && rest.len() > 0u64 && rest[0] == "serve" && (a == "--token" || a.starts_with("--token=")) {
+            rest.push(a.clone())
+            i += 1u64
+            continue
+        }
+        if cmd == "run" && run_wait_script {
+            if a == "--" {
+                pass_all = true
+                i += 1u64
+                continue
+            }
+            if a == "--help" || a == "-h" {
+                rest.push(a.clone())
+                i += 1u64
+                continue
+            }
+            match consume_global(args.clone(), i, mut g)? {
+                .Some(n) => {
+                    i += n
+                    continue
+                }
+                .None => {}
+            }
+            rest.push(a.clone())
+            run_wait_script = false
+            pass_all = true
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            pass_all = true
+            i += 1u64
+            continue
+        }
+        match consume_global(args.clone(), i, mut g)? {
+            .Some(n) => {
+                i += n
+                continue
+            }
+            .None => {}
+        }
+        rest.push(a.clone())
+        i += 1u64
+    }
+    if cmd.len() == 0u64 {
+        cmd = "help".clone()
+    }
+    ParsedCli { globals: g, command: cmd.clone(), rest }
+}
+
+pub fn wants_command_help(cmd: str, rest: Vec<str>) -> bool {
+    if rest.len() == 0u64 {
+        return false
+    }
+    if cmd == "exec" {
+        return rest[0] == "--help" || rest[0] == "-h"
+    }
+    if cmd == "run" {
+        return rest[0] == "--help" || rest[0] == "-h"
+    }
+    for a in rest {
+        if a == "--help" || a == "-h" {
+            return true
+        }
+    }
+    false
+}

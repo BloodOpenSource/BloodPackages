@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "description": "BloodPackages: a global package manager and registry for Blood",
+  "license": "MIT",
+  "keywords": [
+    "package-manager",
+    "registry",
+    "blood"
+  ],
+  "bin": {
+    "bpkg": "bpkg.main"
+  },
+  "scripts": {
+    "check": "blood check",
+    "test": "blood test",
+    "build": "blood build -o dist/bpkg.exe"
+  }
+}

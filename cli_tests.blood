@@ -1,0 +1,35 @@
+namespace bpkg.cli
+
+test "cli parses global flags before and after command" {
+    let p: ParsedCli = parse_cli(["--registry", "http://r.test", "--json", "install", "--offline", "--frozen"])?
+    assert p.command == "install"
+    assert p.globals.registry_override == "http://r.test"
+    assert p.globals.json && p.globals.offline_flag
+    assert p.rest.len() == 1u64 && p.rest[0] == "--frozen"
+    let p2: ParsedCli = parse_cli(["--home=Q:/h", "--token=tok", "whoami"])?
+    assert p2.command == "whoami" && p2.globals.home_override == "Q:/h" && p2.globals.token_override == "tok"
+    let p3: ParsedCli = parse_cli(["--version"])?
+    assert p3.command == "version"
+    let p4: ParsedCli = parse_cli([])?
+    assert p4.command == "help"
+    let p5: ParsedCli = parse_cli(["search", "http", "client", "--limit", "5"])?
+    assert p5.command == "search" && p5.rest.len() == 4u64 && p5.rest[0] == "http" && p5.rest[2] == "--limit"
+    let p6: ParsedCli = parse_cli(["registry", "serve", "--data", "Q:/d", "--token", "tok"])?
+    assert p6.command == "registry" && p6.rest.len() == 5u64 && p6.rest[0] == "serve" && p6.rest[3] == "--token" && p6.rest[4] == "tok"
+    assert p6.globals.token_override == ""
+    let p7: ParsedCli = parse_cli(["--token", "globaltok", "registry", "serve", "--port", "18787", "--token=localtok"])?
+    assert p7.globals.token_override == "globaltok" && p7.rest.len() == 4u64 && p7.rest[3] == "--token=localtok"
+}
+
+test "cli exec and run pass through arguments" {
+    let p: ParsedCli = parse_cli(["--offline", "exec", "greeter", "--json", "--offline"])?
+    assert p.command == "exec" && p.globals.offline_flag
+    assert p.rest.len() == 3u64 && p.rest[0] == "greeter" && p.rest[1] == "--json" && p.rest[2] == "--offline"
+    let r: ParsedCli = parse_cli(["run", "--json", "test", "--release", "extra"])?
+    assert r.command == "run" && r.globals.json
+    assert r.rest.len() == 3u64 && r.rest[0] == "test" && r.rest[1] == "--release" && r.rest[2] == "extra"
+    assert wants_command_help("install".clone(), ["--help".clone()])
+    assert wants_command_help("run".clone(), ["--help".clone()])
+    assert !wants_command_help("run".clone(), ["test".clone(), "--help".clone()])
+    assert !wants_command_help("exec".clone(), ["greeter".clone(), "--help".clone()])
+}

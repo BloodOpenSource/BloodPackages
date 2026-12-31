@@ -1,0 +1,230 @@
+namespace bpkg.config
+
+pub struct Globals {
+    pub home_override: str,
+    pub registry_override: str,
+    pub token_override: str,
+    pub offline_flag: bool,
+    pub json: bool,
+    pub no_color: bool,
+}
+
+pub fn default_globals() -> Globals {
+    Globals { home_override: "", registry_override: "", token_override: "", offline_flag: false, json: false, no_color: false }
+}
+
+pub struct Config {
+    pub home: str,
+    pub registry: str,
+    pub token: str,
+    pub token_explicit: bool,
+    pub offline: bool,
+    pub json: bool,
+    pub no_color: bool,
+}
+
+pub fn default_registry() -> str {
+    "http://127.0.0.1:8787".clone()
+}
+
+pub fn resolve_home(g: Globals) -> str needs { std.sys.Env } fails { bpkg.core.AppError } {
+    if g.home_override.len() > 0u64 {
+        return bpkg.core.clean_rel(g.home_override.clone())
+    }
+    if bpkg.core.env_opt("BPKG_HOME") is .Some(h) {
+        if h.trim().len() > 0u64 {
+            return bpkg.core.clean_rel(h.trim().clone())
+        }
+    }
+    bpkg.core.path_join(bpkg.core.home_dir()?, ".bloodpkg")
+}
+
+pub fn config_path(home: str) -> str {
+    bpkg.core.path_join(home.clone(), "config.json")
+}
+
+pub fn credentials_path(home: str) -> str {
+    bpkg.core.path_join(home.clone(), "credentials.json")
+}
+
+pub fn cache_dir(home: str) -> str {
+    bpkg.core.path_join(home.clone(), "cache")
+}
+
+pub fn bin_dir(home: str) -> str {
+    bpkg.core.path_join(home.clone(), "bin")
+}
+
+pub fn global_dir(home: str) -> str {
+    bpkg.core.path_join(home.clone(), "global")
+}
+
+pub fn global_packages_dir(home: str) -> str {
+    bpkg.core.path_join(global_dir(home.clone()), "packages")
+}
+
+pub fn global_state_path(home: str) -> str {
+    bpkg.core.path_join(global_dir(home.clone()), "state.json")
+}
+
+pub fn registry_data_dir(home: str) -> str {
+    bpkg.core.path_join(home.clone(), "registry")
+}
+
+struct FileConfig {
+    registry: str,
+    offline: bool,
+}
+
+fn read_file_config(home: str) -> FileConfig needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let path: str = config_path(home.clone())
+    if !bpkg.core.fs_exists(path.clone()) {
+        return FileConfig { registry: "", offline: false }
+    }
+    let text: str = bpkg.core.fs_read_text(path.clone())?
+    let v = bpkg.core.parse_json(text) catch {
+        e => fail bpkg.core.AppError { kind: "config_error", message: "invalid ${path}: ${e.message}" }
+    }
+    FileConfig { registry: bpkg.core.jstr(v, "registry"), offline: bpkg.core.jbool(v, "offline") }
+}
+
+pub fn load_config(g: Globals) -> Config needs { std.sys.Env, std.sys.Fs } fails { bpkg.core.AppError } {
+    let home: str = resolve_home(g.clone())?
+    let fc: FileConfig = read_file_config(home.clone())?
+    let reg_raw: str = fc.registry.clone()
+    if reg_raw.len() == 0u64 {
+        reg_raw = default_registry()
+    }
+    if bpkg.core.env_opt("BPKG_REGISTRY") is .Some(r) {
+        if r.trim().len() > 0u64 {
+            reg_raw = r.trim().clone()
+        }
+    }
+    if g.registry_override.len() > 0u64 {
+        reg_raw = g.registry_override.trim().clone()
+    }
+    let registry: str = bpkg.registry.normalize_registry_url(reg_raw)?
+    let offline: bool = g.offline_flag || bpkg.core.env_flag("BPKG_OFFLINE") || fc.offline
+    let token: str = load_token(home.clone(), registry.clone())?
+    let token_explicit: bool = false
+    if bpkg.core.env_opt("BPKG_TOKEN") is .Some(t) {
+        if t.trim().len() > 0u64 {
+            token = t.trim().clone()
+            token_explicit = true
+        }
+    }
+    if g.token_override.len() > 0u64 {
+        token = g.token_override.trim().clone()
+        token_explicit = true
+    }
+    Config { home, registry, token, token_explicit, offline, json: g.json, no_color: g.no_color }
+}
+
+pub fn client_options(cfg: Config) -> bpkg.registry.ClientOptions {
+    bpkg.registry.ClientOptions { registry: cfg.registry.clone(), token: cfg.token.clone(), offline: cfg.offline, home: cfg.home.clone() }
+}
+
+pub fn ensure_home(home: str) needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(home.clone())?
+}
+
+pub fn save_file_config(home: str, registry: str, offline: bool) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let norm: str = bpkg.registry.normalize_registry_url(registry.clone())?
+    let text: str = "{\n  \"schema\": 1,\n  \"registry\": ${bpkg.core.json_quote(norm)},\n  \"offline\": ${if offline { "true" } else { "false" }}\n}\n"
+    bpkg.core.fs_write_atomic(config_path(home.clone()), text)?
+}
+
+pub fn set_saved_registry(home: str, registry: str) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let fc: FileConfig = read_file_config(home.clone())?
+    save_file_config(home.clone(), registry, fc.offline)?
+}
+
+pub fn set_saved_offline(home: str, offline: bool) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let fc: FileConfig = read_file_config(home.clone())?
+    let mut_reg: str = fc.registry.clone()
+    if mut_reg.len() == 0u64 {
+        mut_reg = default_registry()
+    }
+    save_file_config(home.clone(), mut_reg, offline)?
+}
+
+// ── credentials ─────────────────────────────────────────────────────────────
+
+fn read_token_map(home: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let path: str = credentials_path(home.clone())
+    if !bpkg.core.fs_exists(path.clone()) {
+        return []
+    }
+    let text: str = bpkg.core.fs_read_text(path.clone())?
+    let v = bpkg.core.parse_json(text) catch {
+        e => fail bpkg.core.AppError { kind: "config_error", message: "invalid ${path}: ${e.message}" }
+    }
+    bpkg.core.jstr_map(v, "tokens")
+}
+
+fn write_token_map(home: str, pairs: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let sorted: Vec<(str, str)> = pairs.clone()
+    bpkg.core.sort_pairs(mut sorted)
+    let text: str = "{\n  \"schema\": 1,\n  \"tokens\": ${bpkg.core.json_str_map(sorted)}\n}\n"
+    bpkg.core.fs_write_atomic(credentials_path(home.clone()), text)?
+}
+
+pub fn load_token(home: str, registry: str) -> str needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let norm: str = bpkg.registry.normalize_registry_url(registry.clone())?
+    for (r, t) in read_token_map(home.clone())? {
+        if bpkg.core.lower_ascii(r.clone()) == bpkg.core.lower_ascii(norm.clone()) {
+            return t.clone()
+        }
+    }
+    "".clone()
+}
+
+pub fn save_token(home: str, registry: str, token: str) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let norm: str = bpkg.registry.normalize_registry_url(registry.clone())?
+    let tok: str = token.trim().clone()
+    if tok.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "auth_error", message: "token must not be empty" }
+    }
+    let pairs: Vec<(str, str)> = []
+    for (r, t) in read_token_map(home.clone())? {
+        if bpkg.core.lower_ascii(r.clone()) == bpkg.core.lower_ascii(norm.clone()) {
+            continue
+        }
+        pairs.push((r.clone(), t.clone()))
+    }
+    pairs.push((norm, tok))
+    write_token_map(home.clone(), pairs)?
+}
+
+pub fn remove_token(home: str, registry: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let norm: str = bpkg.registry.normalize_registry_url(registry.clone())?
+    let pairs: Vec<(str, str)> = []
+    let removed: bool = false
+    for (r, t) in read_token_map(home.clone())? {
+        if bpkg.core.lower_ascii(r.clone()) == bpkg.core.lower_ascii(norm.clone()) {
+            removed = true
+        } else {
+            pairs.push((r.clone(), t.clone()))
+        }
+    }
+    if removed {
+        write_token_map(home.clone(), pairs)?
+    }
+    removed
+}
+
+pub fn list_tokens(home: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let pairs: Vec<(str, str)> = read_token_map(home.clone())?
+    bpkg.core.sort_pairs(mut pairs)
+    pairs
+}
+
+pub fn mask_token(token: str) -> str {
+    if token.len() == 0u64 {
+        return "".clone()
+    }
+    if token.len() <= 8u64 {
+        return "********".clone()
+    }
+    "${token[0u64..4u64]}...${token[token.len() - 4u64..token.len()]}"
+}

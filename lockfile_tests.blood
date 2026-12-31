@@ -1,0 +1,40 @@
+namespace bpkg.lockfile
+
+test "lockfile roundtrip and comparison" {
+    let lock = empty_lock("app")
+    lock.packages.push(LockedPackage {
+        name: "foo", version: "1.2.0", source: "registry", registry: "http://127.0.0.1:8787",
+        url: "", git_ref: "", commit: "", path: "",
+        integrity: "blake3-abc", hash: "blake3-def", vendor_hash: "blake3-ghi",
+        dependencies: ["bar"], dev: false,
+    })
+    lock.packages.push(LockedPackage {
+        name: "bar", version: "0.1.0", source: "registry", registry: "http://127.0.0.1:8787",
+        url: "", git_ref: "", commit: "", path: "",
+        integrity: "blake3-xyz", hash: "blake3-uvw", vendor_hash: "",
+        dependencies: [], dev: false,
+    })
+    let text = lock_to_json(lock.clone())
+    let parsed = parse_lock(text)?
+    assert parsed.root == "app" && parsed.packages.len() == 2u64
+    assert parsed.packages[0].name == "bar"
+    let .Some(foo) = find_locked(parsed.clone(), "foo") else { assert false; return }
+    assert foo.version == "1.2.0" && foo.dependencies[0] == "bar" && foo.integrity == "blake3-abc"
+    assert first_difference(lock.clone(), parsed.clone()) is .None
+    let changed = parsed.clone()
+    changed.packages[1].version = "2.0.0"
+    assert first_difference(lock.clone(), changed) == .Some("foo")
+}
+
+test "lockfile disk roundtrip" {
+    provide { std.sys.Host } {
+        let dir = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-lock-test-${bpkg.core.random_hex(6)}")
+        let lock = empty_lock("app")
+        save_lock(dir, lock.clone())?
+        let loaded = load_lock(dir)?
+        assert loaded is .Some(_)
+        let .Some(l) = loaded else { assert false; return }
+        assert l.root == "app" && l.packages.len() == 0u64
+        bpkg.core.fs_remove_tree(dir)?
+    }
+}

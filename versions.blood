@@ -1,0 +1,221 @@
+namespace bpkg.versions
+
+/// A parsed version constraint. Alternatives are OR-ed; each VersionReq is a
+/// Cargo-style AND of comparators from Blood's `semver` package. Empty,
+/// `latest` and `*` allow a prerelease fallback when no stable version exists.
+pub struct VersionConstraint {
+    pub raw: str,
+    pub alternatives: Vec<semver.VersionReq>,
+    pub allow_pre_fallback: bool,
+}
+
+pub fn parse_version_strict(s: str) -> semver.Version fails { bpkg.core.AppError } {
+    semver.Version.parse(s.clone()) catch {
+        _ => fail bpkg.core.AppError { kind: "manifest_error", message: "invalid semantic version \"${s}\" (expected MAJOR.MINOR.PATCH)" }
+    }
+}
+
+pub fn parse_version(s: str) -> semver.Version fails { bpkg.core.AppError } {
+    let t: str = s.trim()
+    if t.starts_with("v") || t.starts_with("V") {
+        t = t[1u64..t.len()].clone()
+    }
+    parse_version_strict(t)?
+}
+
+pub fn is_valid_version(s: str) -> bool {
+    semver.Version.parse(s.clone()) catch { _ => return false }
+    true
+}
+
+pub fn is_valid_constraint(raw: str) -> bool {
+    try_parse_constraint(raw) is .Some(_)
+}
+
+pub fn try_parse_constraint(raw: str) -> Option<VersionConstraint> {
+    let c: VersionConstraint = parse_constraint(raw) catch { _ => return .None }
+    .Some(c)
+}
+
+fn numeric_parts(s: str) -> u64 {
+    let n: u64 = 0u64
+    for p in s.split(".") {
+        if bpkg.core.parse_u64(p) is .None {
+            return 0u64
+        }
+        n += 1u64
+    }
+    n
+}
+
+fn bump_upper(hi: str) -> Option<str> {
+    let parts: Vec<str> = hi.split(".")
+    if parts.len() == 3u64 {
+        return .None
+    }
+    if parts.len() == 2u64 {
+        let major: u64 = bpkg.core.parse_u64(parts[0]) ?? return .None
+        let minor: u64 = bpkg.core.parse_u64(parts[1]) ?? return .None
+        return .Some("<${major}.${minor + 1u64}.0")
+    }
+    if parts.len() == 1u64 {
+        let major: u64 = bpkg.core.parse_u64(parts[0]) ?? return .None
+        return .Some("<${major + 1u64}.0.0")
+    }
+    .None
+}
+
+fn expand_alternative(alt: str) -> str fails { bpkg.core.AppError } {
+    let hyphen = bpkg.core.split_once(alt, " - ")
+    if hyphen is .Some(pair) {
+        let lo: str = pair.0.trim()
+        let hi: str = pair.1.trim()
+        if lo.len() == 0u64 || hi.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid hyphen range \"${alt}\"" }
+        }
+        if numeric_parts(hi) == 3u64 {
+            return ">=${lo}, <=${hi}"
+        }
+        let upper: str = bump_upper(hi) ?? fail bpkg.core.AppError { kind: "manifest_error", message: "invalid hyphen upper bound \"${hi}\"" }
+        return ">=${lo}, ${upper}"
+    }
+    alt.clone()
+}
+
+/// Parses a Cargo-style constraint with `||` alternatives and hyphen ranges.
+pub fn parse_constraint(raw: str) -> VersionConstraint fails { bpkg.core.AppError } {
+    let t: str = raw.trim()
+    let lower: str = bpkg.core.lower_ascii(t)
+    if t.len() == 0u64 || lower == "latest" || t == "*" || lower == "x" {
+        return VersionConstraint {
+            raw: if t.len() == 0u64 { "latest".clone() } else { t.clone() },
+            alternatives: [semver.VersionReq.STAR],
+            allow_pre_fallback: true,
+        }
+    }
+    let alternatives: Vec<semver.VersionReq> = []
+    for part in t.split("||") {
+        let alt: str = part.trim()
+        if alt.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid version constraint \"${raw}\": empty alternative" }
+        }
+        let expanded: str = expand_alternative(alt)?
+        let req = semver.VersionReq.parse(expanded.clone()) catch {
+            _ => fail bpkg.core.AppError { kind: "manifest_error", message: "invalid version constraint \"${raw}\"" }
+        }
+        alternatives.push(req)
+    }
+    VersionConstraint { raw: t.clone(), alternatives, allow_pre_fallback: false }
+}
+
+fn matches_parsed(c: VersionConstraint, v: semver.Version) -> bool {
+    for req in c.alternatives {
+        if req.matches(v) {
+            return true
+        }
+    }
+    false
+}
+
+fn matches_relaxed_parsed(c: VersionConstraint, v: semver.Version) -> bool {
+    let plain = semver.Version.new(v.major, v.minor, v.patch)
+    for req in c.alternatives {
+        if req.matches(plain) {
+            return true
+        }
+    }
+    false
+}
+
+/// Strict matching: prereleases only match when the constraint opts into them.
+pub fn matches_strict(c: VersionConstraint, version: str) -> bool {
+    let v = parse_version(version) catch { _ => return false }
+    matches_parsed(c, v)
+}
+
+/// Matching that also accepts prereleases when the constraint is `latest`/`*`.
+pub fn matches_relaxed(c: VersionConstraint, version: str) -> bool {
+    let v = parse_version(version) catch { _ => return false }
+    if matches_parsed(c, v) {
+        return true
+    }
+    if c.allow_pre_fallback {
+        return matches_relaxed_parsed(c, v)
+    }
+    false
+}
+
+pub fn matches(c: VersionConstraint, version: str) -> bool {
+    matches_strict(c, version)
+}
+
+/// Compares two version strings by SemVer precedence, ignoring build metadata.
+pub fn compare(a: str, b: str) -> i64 {
+    let va = parse_version(a) catch { _ => return 0i64 }
+    let vb = parse_version(b) catch { _ => return 0i64 }
+    match semver.Version.cmp_precedence(va, vb) {
+        .Less => -1i64,
+        .Equal => 0i64,
+        .Greater => 1i64,
+    }
+}
+
+pub fn is_prerelease(version: str) -> bool {
+    let v = parse_version(version) catch { _ => return false }
+    v.is_prerelease()
+}
+
+/// Picks the highest version satisfying the constraint. Stable versions win;
+/// for `latest`/`*`, prereleases are considered only when no stable matches.
+pub fn highest_matching(versions: Vec<str>, constraint_raw: str) -> Option<str> {
+    let c = parse_constraint(constraint_raw) catch { _ => return .None }
+    let best: Option<str> = .None
+    for v in versions {
+        if matches_strict(c, v) {
+            best = pick_higher(best, v)
+        }
+    }
+    if best is .None && c.allow_pre_fallback {
+        for v in versions {
+            if matches_relaxed(c, v) {
+                best = pick_higher(best, v)
+            }
+        }
+    }
+    best
+}
+
+pub fn pick_higher(current: Option<str>, candidate: str) -> Option<str> {
+    match current {
+        .None => .Some(candidate.clone()),
+        .Some(cur) => {
+            if compare(candidate.clone(), cur.clone()) > 0i64 {
+                .Some(candidate.clone())
+            } else {
+                .Some(cur.clone())
+            }
+        }
+    }
+}
+
+pub fn default_caret(version: str) -> str {
+    "^${version}"
+}
+
+/// Sorts version strings ascending by SemVer precedence.
+pub fn sort_versions(mut versions: Vec<str>) {
+    let n: u64 = versions.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: str = versions[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        let k: i64 = j
+        while k >= 0i64 && compare(versions[k.to_u64()].clone(), cur.clone()) > 0i64 {
+            versions[k.to_u64() + 1u64] = versions[k.to_u64()].clone()
+            k -= 1i64
+        }
+        let insert_at: i64 = k + 1i64
+        versions[insert_at.to_u64()] = cur
+        i += 1u64
+    }
+}

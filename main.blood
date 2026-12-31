@@ -1,0 +1,74 @@
+namespace bpkg
+
+fn current_argv0() -> str needs { std.sys.Env } {
+    match std.os.argv0_bytes() {
+        .Some(b) => {
+            let s: str = b.to_str() catch { _ => return "".clone() }
+            s
+        }
+        .None => "".clone(),
+    }
+}
+
+fn handle_cli(cfg: bpkg.config.Config, command: str, rest: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if command != "help" && bpkg.cli.wants_command_help(command.clone(), rest.clone()) {
+        let h: str = bpkg.help.command_help(command.clone())
+        if h.len() > 0u64 {
+            bpkg.core.print_out(h)
+        } else {
+            bpkg.core.print_out(bpkg.help.general_help())
+        }
+        return 0u8
+    }
+    bpkg.commands.run_command(cfg, command, rest) catch {
+        e => {
+            bpkg.core.print_err("error: ${e.message}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv0: str = current_argv0()
+        let base: str = bpkg.core.lower_ascii(bpkg.core.strip_exe(bpkg.core.path_basename(argv0.clone())))
+        if base.len() > 0u64 && base != "bpkg" && base != "bloodpkg" {
+            let code: u8 = bpkg.global.dispatch_shim(base.clone(), std.os.args()) catch {
+                e => {
+                    bpkg.core.print_err("error: ${e.message}")
+                    1u8
+                }
+            }
+            return code
+        }
+        let raw_args: Vec<str> = std.os.args()
+        let parsed: bpkg.cli.ParsedCli = bpkg.cli.parse_cli(raw_args) catch {
+            e => {
+                bpkg.core.print_err("error: ${e.message}")
+                return 1u8
+            }
+        }
+        let cfg: bpkg.config.Config = bpkg.config.load_config(parsed.globals.clone()) catch {
+            e => {
+                bpkg.core.print_err("error: ${e.message}")
+                return 1u8
+            }
+        }
+        if parsed.command == "registry" && parsed.rest.len() > 0u64 && parsed.rest[0] == "serve" {
+            let serve_args: Vec<str> = if parsed.rest.len() > 1u64 { parsed.rest[1u64..parsed.rest.len()].to_vec() } else { [] }
+            let plan: bpkg.commands.ServePlan = bpkg.commands.prepare_serve(cfg.clone(), serve_args) catch {
+                e => {
+                    bpkg.core.print_err("error: ${e.message}")
+                    return 1u8
+                }
+            }
+            bpkg.commands.print_serve_banner(cfg.clone(), plan.clone())
+            provide { bpkg.registry.ServerConfig.Live(plan.data_dir.clone(), plan.token.clone()), bpkg.registry.ServerApp } {
+                return bpkg.registry.serve_registry(plan.data_dir.clone(), plan.token.clone(), plan.host.clone(), plan.port)
+            }
+        }
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            return handle_cli(cfg, parsed.command.clone(), parsed.rest.clone())
+        }
+    }
+}

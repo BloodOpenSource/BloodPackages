@@ -1,0 +1,51 @@
+namespace bpkg.config
+
+test "config load save and credentials" {
+    provide { std.sys.Host } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-cfg-${bpkg.core.random_hex(6)}")
+        let g: Globals = default_globals()
+        g.home_override = root.clone()
+        g.registry_override = "http://127.0.0.1:9999/".clone()
+        g.offline_flag = true
+        g.json = true
+        let cfg: Config = load_config(g.clone())?
+        assert cfg.home == bpkg.core.clean_rel(root.clone())
+        assert cfg.registry == "http://127.0.0.1:9999"
+        assert cfg.offline && cfg.json && cfg.token.len() == 0u64 && !cfg.token_explicit
+        // Saved config is used when there is no override.
+        save_file_config(root.clone(), "http://127.0.0.1:9999".clone(), false)?
+        let g2: Globals = default_globals()
+        g2.home_override = root.clone()
+        let cfg2: Config = load_config(g2)?
+        assert cfg2.registry == "http://127.0.0.1:9999" && !cfg2.offline
+        set_saved_offline(root.clone(), true)?
+        let cfg3: Config = load_config(g2.clone())?
+        assert cfg3.offline
+        set_saved_registry(root.clone(), "http://registry.example:8080".clone())?
+        let cfg4: Config = load_config(g2.clone())?
+        assert cfg4.registry == "http://registry.example:8080" && cfg4.offline
+        // Credentials are stored per normalized registry.
+        save_token(root.clone(), "http://registry.example:8080/".clone(), "secret-token-value")?
+        save_token(root.clone(), "http://other.example".clone(), "other-token")?
+        assert load_token(root.clone(), "http://registry.example:8080".clone())? == "secret-token-value"
+        assert list_tokens(root.clone())?.len() == 2u64
+        let g3: Globals = default_globals()
+        g3.home_override = root.clone()
+        let cfg5: Config = load_config(g3)?
+        assert cfg5.token == "secret-token-value" && !cfg5.token_explicit
+        let g4: Globals = default_globals()
+        g4.home_override = root.clone()
+        g4.token_override = "override-token".clone()
+        let cfg6: Config = load_config(g4)?
+        assert cfg6.token == "override-token" && cfg6.token_explicit
+        assert remove_token(root.clone(), "http://registry.example:8080".clone())?
+        assert !remove_token(root.clone(), "http://registry.example:8080".clone())?
+        assert load_token(root.clone(), "http://registry.example:8080".clone())? == ""
+        assert list_tokens(root.clone())?.len() == 1u64
+        assert mask_token("abcdefghijklmnop".clone()) == "abcd...mnop"
+        assert mask_token("short".clone()) == "********"
+        let copts: bpkg.registry.ClientOptions = client_options(cfg5.clone())
+        assert copts.registry == cfg5.registry && copts.token == cfg5.token && copts.home == cfg5.home
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}

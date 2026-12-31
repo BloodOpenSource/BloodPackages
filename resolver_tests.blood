@@ -1,0 +1,207 @@
+namespace bpkg.resolver
+
+fn meta(name: str, version: str, deps: Vec<bpkg.manifest.Dependency>, yanked: bool) -> bpkg.registry.VersionMeta {
+    bpkg.registry.VersionMeta {
+        name: name.clone(),
+        version: version.clone(),
+        description: "".clone(),
+        license: "".clone(),
+        authors: [],
+        repository: "".clone(),
+        homepage: "".clone(),
+        keywords: [],
+        entry: "".clone(),
+        bin: [],
+        dependencies: deps.clone(),
+        dev_dependencies: [],
+        scripts: [],
+        blood: "".clone(),
+        integrity: "blake3-0000000000000000000000000000000000000000000000000000000000000000".clone(),
+        size: 0u64,
+        published_at: "".clone(),
+        publisher: "".clone(),
+        yanked,
+    }
+}
+
+fn info_json(name: str, latest: str, versions: Vec<bpkg.registry.VersionMeta>) -> str {
+    bpkg.registry.package_info_to_json(bpkg.registry.PackageInfo {
+        name: name.clone(),
+        description: "".clone(),
+        license: "".clone(),
+        repository: "".clone(),
+        homepage: "".clone(),
+        keywords: [],
+        latest: latest.clone(),
+        versions: versions.clone(),
+    })
+}
+
+fn locked_pref(name: str, version: str) -> bpkg.lockfile.LockedPackage {
+    bpkg.lockfile.LockedPackage {
+        name: name.clone(),
+        version: version.clone(),
+        source: "registry".clone(),
+        registry: "http://registry.test".clone(),
+        url: "".clone(),
+        git_ref: "".clone(),
+        commit: "".clone(),
+        path: "".clone(),
+        integrity: "".clone(),
+        hash: "".clone(),
+        vendor_hash: "".clone(),
+        dependencies: [],
+        dev: false,
+    }
+}
+
+fn opts_for(registry: str, home: str) -> ResolveOptions {
+    ResolveOptions { registry: registry.clone(), offline: false, home: home.clone(), include_dev: true, preferred: [] }
+}
+
+fn req_of(name: str, raw: str, dev: bool) -> Requirement fails { bpkg.core.AppError } {
+    let dep: bpkg.manifest.Dependency = bpkg.manifest.make_dependency(name, raw)?
+    let res: Result<Requirement, ResolveError> = try requirement_from_dep(dep, "".clone(), "root".clone(), dev)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail bpkg.core.app_error(e.kind, e.message),
+    }
+}
+
+fn write_path_pkg(dir: str, name: str, version: str, prod: Vec<(str, str)>, dev: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "package.blood"), "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n}\n")?
+    let m = bpkg.manifest.default_manifest()
+    for (n, raw) in prod {
+        m.dependencies.push(bpkg.manifest.make_dependency(n.clone(), raw.clone())?)
+    }
+    for (n, raw) in dev {
+        m.dev_dependencies.push(bpkg.manifest.make_dependency(n.clone(), raw.clone())?)
+    }
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+}
+
+test "resolver resolves path dependencies and dev flags" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-res-path-${bpkg.core.random_hex(6)}")
+        let lib_dir: str = bpkg.core.path_join(root.clone(), "lib")
+        let dev_dir: str = bpkg.core.path_join(root.clone(), "devlib")
+        let app_dir: str = bpkg.core.path_join(root.clone(), "app")
+        write_path_pkg(lib_dir.clone(), "lib", "1.2.0", [], [])?
+        write_path_pkg(dev_dir.clone(), "devlib", "0.1.0", [], [])?
+        write_path_pkg(app_dir.clone(), "app", "0.1.0", [("lib".clone(), "path:../lib".clone())], [("devlib".clone(), "path:../devlib".clone())])?
+        let app_spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(app_dir.clone())?
+        let reqs: Vec<Requirement> = root_requirements(app_spec.manifest.clone(), app_dir.clone(), true) catch {
+            e => fail bpkg.core.app_error("test", e.message)
+        }
+        let cands: Vec<Candidate> = resolve(reqs, opts_for("http://registry.test".clone(), bpkg.core.path_join(root.clone(), "home")), "app")?
+        assert cands.len() == 2u64
+        let lib: Option<Candidate> = find_candidate(cands.clone(), "lib".clone())
+        let devlib: Option<Candidate> = find_candidate(cands.clone(), "devlib".clone())
+        assert lib is .Some(l) && l.version == "1.2.0" && l.source == "path" && !l.dev
+        assert devlib is .Some(d) && d.version == "0.1.0" && d.dev
+        let reqs_prod: Vec<Requirement> = root_requirements(app_spec.manifest.clone(), app_dir.clone(), false) catch {
+            e => fail bpkg.core.app_error("test", e.message)
+        }
+        let cands_prod: Vec<Candidate> = resolve(reqs_prod, opts_for("http://registry.test".clone(), bpkg.core.path_join(root.clone(), "home")), "app")?
+        assert cands_prod.len() == 1u64 && cands_prod[0].name == "lib" && !cands_prod[0].dev
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}
+
+test "resolver backtracks across registry candidates" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-res-bt-${bpkg.core.random_hex(6)}")
+        http.ClientStubCtrl.on_get("/api/v1/packages/foo", 200u16, info_json("foo", "1.1.0", [
+            meta("foo", "1.1.0", [bpkg.manifest.make_dependency("bar", "^2.0.0")?], false),
+            meta("foo", "1.0.0", [bpkg.manifest.make_dependency("bar", "^1.0.0")?], false),
+        ]))
+        http.ClientStubCtrl.on_get("/api/v1/packages/bar", 200u16, info_json("bar", "2.0.0", [
+            meta("bar", "2.0.0", [], false),
+            meta("bar", "1.0.0", [], false),
+        ]))
+        let reqs: Vec<Requirement> = [
+            req_of("foo", "^1.0.0", false)?,
+            req_of("bar", "^1.0.0", false)?,
+        ]
+        let cands: Vec<Candidate> = resolve(reqs, opts_for("http://registry.test".clone(), root.clone()), "root")?
+        assert cands.len() == 2u64
+        let foo: Option<Candidate> = find_candidate(cands.clone(), "foo".clone())
+        let bar: Option<Candidate> = find_candidate(cands.clone(), "bar".clone())
+        assert foo is .Some(f) && f.version == "1.0.0"
+        assert bar is .Some(b) && b.version == "1.0.0"
+        // Conflict when no backtracking can satisfy both constraints.
+        let reqs2: Vec<Requirement> = [
+            req_of("foo", "^1.0.0", false)?,
+            req_of("bar", "^3.0.0", false)?,
+        ]
+        let res: Result<Vec<Candidate>, bpkg.core.AppError> = try resolve(reqs2, opts_for("http://registry.test".clone(), root.clone()), "root")
+        match res {
+            .Err(e) => {
+                assert e.kind == "version_conflict"
+                assert e.message.contains("bar") && e.message.contains("could not resolve")
+            }
+            .Ok(_) => assert false,
+        }
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}
+
+test "resolver yanked prerelease and lock preference rules" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-res-yp-${bpkg.core.random_hex(6)}")
+        http.ClientStubCtrl.on_get("/api/v1/packages/foo", 200u16, info_json("foo", "1.1.0", [
+            meta("foo", "1.1.0", [], true),
+            meta("foo", "1.0.0", [], false),
+        ]))
+        let reqs: Vec<Requirement> = [
+            req_of("foo", "^1.0.0", false)?,
+        ]
+        let cands: Vec<Candidate> = resolve(reqs.clone(), opts_for("http://registry.test".clone(), root.clone()), "root")?
+        assert find_candidate(cands, "foo".clone()) is .Some(f) && f.version == "1.0.0"
+        let mut_opts: ResolveOptions = opts_for("http://registry.test".clone(), root.clone())
+        mut_opts.preferred = [locked_pref("foo", "1.1.0")]
+        let cands2: Vec<Candidate> = resolve(reqs.clone(), mut_opts, "root")?
+        assert find_candidate(cands2, "foo".clone()) is .Some(f) && f.version == "1.1.0"
+        // Lock preference keeps a non-yanked older version when preferred.
+        http.ClientStubCtrl.on_get("/api/v1/packages/bar", 200u16, info_json("bar", "1.2.0", [
+            meta("bar", "1.2.0", [], false),
+            meta("bar", "1.0.0", [], false),
+        ]))
+        let breq: Vec<Requirement> = [
+            req_of("bar", "^1.0.0", false)?,
+        ]
+        let bcands: Vec<Candidate> = resolve(breq.clone(), opts_for("http://registry.test".clone(), root.clone()), "root")?
+        assert find_candidate(bcands, "bar".clone()) is .Some(b) && b.version == "1.2.0"
+        let mut_bopts: ResolveOptions = opts_for("http://registry.test".clone(), root.clone())
+        mut_bopts.preferred = [locked_pref("bar", "1.0.0")]
+        let bcands2: Vec<Candidate> = resolve(breq, mut_bopts, "root")?
+        assert find_candidate(bcands2, "bar".clone()) is .Some(b) && b.version == "1.0.0"
+        // Pre-release fallback for latest when only pre-releases exist.
+        http.ClientStubCtrl.on_get("/api/v1/packages/pre", 200u16, info_json("pre", "1.0.0-alpha.1", [
+            meta("pre", "1.0.0-alpha.1", [], false),
+        ]))
+        let preq: Vec<Requirement> = [
+            req_of("pre", "latest", false)?,
+        ]
+        let pcands: Vec<Candidate> = resolve(preq, opts_for("http://registry.test".clone(), root.clone()), "root")?
+        assert find_candidate(pcands, "pre".clone()) is .Some(p) && p.version == "1.0.0-alpha.1"
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}
+
+test "resolver reports missing registry packages" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-res-nf-${bpkg.core.random_hex(6)}")
+        http.ClientStubCtrl.on_get("/api/v1/packages/missing", 404u16, "{\"error\": {\"code\": \"not_found\", \"message\": \"package missing not found\"}}")
+        let reqs: Vec<Requirement> = [
+            req_of("missing", "latest", false)?,
+        ]
+        let res: Result<Vec<Candidate>, bpkg.core.AppError> = try resolve(reqs, opts_for("http://registry.test".clone(), root.clone()), "root")
+        match res {
+            .Err(e) => assert e.kind == "not_found" && e.message.contains("missing"),
+            .Ok(_) => assert false,
+        }
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}

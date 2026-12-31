@@ -1,0 +1,1702 @@
+namespace bpkg.commands
+
+pub struct ParsedArgs {
+    pub values: Vec<(str, str)>,
+    pub bools: Vec<str>,
+    pub positionals: Vec<str>,
+}
+
+pub struct ServePlan {
+    pub data_dir: str,
+    pub token: str,
+    pub host: str,
+    pub port: u16,
+    pub token_created: bool,
+    pub token_path: str,
+}
+
+struct Check {
+    name: str,
+    status: str,
+    detail: str,
+}
+
+fn parse_args(args: Vec<str>, value_flags: Vec<str>, bool_flags: Vec<str>) -> ParsedArgs fails { bpkg.core.AppError } {
+    let values: Vec<(str, str)> = []
+    let bools: Vec<str> = []
+    let positionals: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--" {
+            let k: u64 = i + 1u64
+            while k < args.len() {
+                positionals.push(args[k].clone())
+                k += 1u64
+            }
+            break
+        }
+        if a.starts_with("--") {
+            if bpkg.core.split_once(a.clone(), "=") is .Some(pair) {
+                let flag: str = pair.0.clone()
+                if !value_flags.contains(flag.clone()) {
+                    fail bpkg.core.AppError { kind: "usage", message: "unknown option ${flag}" }
+                }
+                values.push((flag, pair.1.clone()))
+                i += 1u64
+                continue
+            }
+            if value_flags.contains(a.clone()) {
+                if i + 1u64 >= args.len() {
+                    fail bpkg.core.AppError { kind: "usage", message: "option ${a} requires a value" }
+                }
+                values.push((a.clone(), args[i + 1u64].clone()))
+                i += 2u64
+                continue
+            }
+            if bool_flags.contains(a.clone()) {
+                bools.push(a.clone())
+                i += 1u64
+                continue
+            }
+            fail bpkg.core.AppError { kind: "usage", message: "unknown option ${a}" }
+        }
+        if a.starts_with("-") && a.len() > 1u64 {
+            if bool_flags.contains(a.clone()) {
+                bools.push(a.clone())
+                i += 1u64
+                continue
+            }
+            fail bpkg.core.AppError { kind: "usage", message: "unknown option ${a}" }
+        }
+        positionals.push(a.clone())
+        i += 1u64
+    }
+    ParsedArgs { values, bools, positionals }
+}
+
+fn opt_val(p: ParsedArgs, flag: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (k, v) in p.values {
+        if k == flag {
+            out = .Some(v.clone())
+        }
+    }
+    out
+}
+
+fn has_bool(p: ParsedArgs, flag: str) -> bool {
+    p.bools.contains(flag)
+}
+
+fn emit_json(cfg: bpkg.config.Config, raw: str) needs { std.sys.Stdio } {
+    bpkg.core.print_line(bpkg.registry.pretty_json(raw))
+}
+
+fn emit(cfg: bpkg.config.Config, json_text: str, human: str) needs { std.sys.Stdio } {
+    if cfg.json {
+        emit_json(cfg, json_text)
+    } else {
+        bpkg.core.print_line(human)
+    }
+}
+
+fn print_table(headers: Vec<str>, rows: Vec<Vec<str>>) needs { std.sys.Stdio } {
+    let widths: Vec<u64> = []
+    for h in headers.clone() {
+        widths.push(h.len())
+    }
+    for row in rows.clone() {
+        let k: u64 = 0u64
+        while k < row.len() && k < widths.len() {
+            if row[k].len() > widths[k] {
+                widths[k] = row[k].len()
+            }
+            k += 1u64
+        }
+    }
+    let hline: str = ""
+    let k: u64 = 0u64
+    while k < headers.len() {
+        if k > 0u64 {
+            hline.push("  ")
+        }
+        hline.push(bpkg.core.pad_right(headers[k].clone(), widths[k]))
+        k += 1u64
+    }
+    bpkg.core.print_line(hline.trim().clone())
+    for row in rows {
+        let line: str = ""
+        let c: u64 = 0u64
+        while c < row.len() && c < widths.len() {
+            if c > 0u64 {
+                line.push("  ")
+            }
+            line.push(bpkg.core.pad_right(row[c].clone(), widths[c]))
+            c += 1u64
+        }
+        bpkg.core.print_line(line.trim().clone())
+    }
+}
+
+fn self_exe() -> str needs { std.sys.Process } fails { bpkg.core.AppError } {
+    std.sys.Process.self_path() catch {
+        _ => fail bpkg.core.AppError { kind: "io_error", message: "cannot locate the bpkg executable" }
+    }
+}
+
+fn locked_pkg_json(p: bpkg.lockfile.LockedPackage) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("name".clone(), bpkg.core.json_quote(p.name.clone())))
+    fields.push(("version".clone(), bpkg.core.json_quote(p.version.clone())))
+    fields.push(("source".clone(), bpkg.core.json_quote(p.source.clone())))
+    fields.push(("registry".clone(), bpkg.core.json_quote(p.registry.clone())))
+    fields.push(("path".clone(), bpkg.core.json_quote(p.path.clone())))
+    fields.push(("integrity".clone(), bpkg.core.json_quote(p.integrity.clone())))
+    fields.push(("hash".clone(), bpkg.core.json_quote(p.hash.clone())))
+    fields.push(("vendorHash".clone(), bpkg.core.json_quote(p.vendor_hash.clone())))
+    fields.push(("dependencies".clone(), bpkg.core.json_str_list(p.dependencies.clone())))
+    fields.push(("dev".clone(), if p.dev { "true".clone() } else { "false".clone() }))
+    bpkg.core.json_map_raw(fields)
+}
+
+fn install_result_json(r: bpkg.project.InstallResult) -> str {
+    let pkgs: Vec<str> = []
+    for p in r.packages.clone() {
+        pkgs.push(locked_pkg_json(p))
+    }
+    let fields: Vec<(str, str)> = []
+    fields.push(("project".clone(), bpkg.core.json_quote(r.project_dir.clone())))
+    fields.push(("name".clone(), bpkg.core.json_quote(r.name.clone())))
+    fields.push(("version".clone(), bpkg.core.json_quote(r.version.clone())))
+    fields.push(("packages".clone(), bpkg.core.json_array_raw(pkgs)))
+    fields.push(("installed".clone(), bpkg.core.json_str_list(r.installed.clone())))
+    fields.push(("removed".clone(), bpkg.core.json_str_list(r.removed.clone())))
+    fields.push(("changed".clone(), if r.changed { "true".clone() } else { "false".clone() }))
+    fields.push(("frozen".clone(), if r.frozen { "true".clone() } else { "false".clone() }))
+    fields.push(("upToDate".clone(), if r.up_to_date { "true".clone() } else { "false".clone() }))
+    bpkg.core.json_map_raw(fields)
+}
+
+fn print_install_human(r: bpkg.project.InstallResult) needs { std.sys.Stdio } {
+    if r.up_to_date {
+        bpkg.core.print_line("dependencies are up to date (${r.packages.len()} packages)")
+        return
+    }
+    for name in r.installed.clone() {
+        let line: str = "  + ${name}".clone()
+        for p in r.packages.clone() {
+            if p.name == name {
+                line = "  + ${name}@${p.version.clone()}"
+            }
+        }
+        bpkg.core.print_line(line)
+    }
+    for name in r.removed.clone() {
+        bpkg.core.print_line("  - ${name}")
+    }
+    bpkg.core.print_line("installed ${r.installed.len()} package(s), removed ${r.removed.len()} package(s); ${r.packages.len()} total")
+}
+
+// ── init / new ──────────────────────────────────────────────────────────────
+
+pub fn cmd_init(cfg: bpkg.config.Config, args: Vec<str>, is_new: bool) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, ["--name"], ["--lib", "--bin"]) ?
+    if has_bool(p.clone(), "--lib") && has_bool(p.clone(), "--bin") {
+        fail bpkg.core.AppError { kind: "usage", message: "choose either --lib or --bin" }
+    }
+    let want_bin: bool = has_bool(p.clone(), "--bin")
+    let target: str = "".clone()
+    let explicit: str = "".clone()
+    if opt_val(p.clone(), "--name") is .Some(n) {
+        explicit = n.clone()
+    }
+    if is_new {
+        if p.positionals.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg new requires a package directory name" }
+        }
+        target = p.positionals[0].clone()
+        if explicit.len() == 0u64 {
+            explicit = target.clone()
+        }
+        let cwd: str = bpkg.project.current_dir()?
+        let abs: str = if bpkg.core.is_abs_path(target.clone()) {
+            bpkg.core.clean_rel(target.clone())
+        } else {
+            bpkg.core.clean_rel(bpkg.core.path_join(cwd.clone(), target.clone()))
+        }
+        if bpkg.core.fs_is_dir(abs.clone()) {
+            let entries = bpkg.core.fs_list(abs.clone()) catch { _ => [] }
+            if entries.len() > 0u64 {
+                fail bpkg.core.AppError { kind: "already_exists", message: "directory ${target} already exists and is not empty" }
+            }
+        }
+    } else {
+        if p.positionals.len() > 1u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg init accepts at most one path argument" }
+        }
+        if p.positionals.len() == 1u64 {
+            target = p.positionals[0].clone()
+        }
+    }
+    let r: bpkg.scaffold.InitResult = bpkg.scaffold.init_project(target.clone(), explicit.clone(), want_bin)?
+    let files_json: Vec<str> = []
+    for f in r.files.clone() {
+        files_json.push(bpkg.core.json_quote(f.clone()))
+    }
+    let fields: Vec<(str, str)> = []
+    fields.push(("name".clone(), bpkg.core.json_quote(r.name.clone())))
+    fields.push(("version".clone(), bpkg.core.json_quote(r.version.clone())))
+    fields.push(("kind".clone(), bpkg.core.json_quote(r.kind.clone())))
+    fields.push(("dir".clone(), bpkg.core.json_quote(r.dir.clone())))
+    fields.push(("files".clone(), bpkg.core.json_array_raw(files_json)))
+    let j: str = bpkg.core.json_map_raw(fields)
+    if cfg.json {
+        emit_json(cfg, j)
+    } else {
+        bpkg.core.print_line("created ${r.kind} package ${r.name}@${r.version} in ${r.dir}")
+        let flist: Vec<str> = []
+        for f in r.files.clone() {
+            flist.push(f.clone())
+        }
+        bpkg.core.print_line("  files: ${std.text.join(flist, ", ")}")
+        if is_new && target.len() > 0u64 && target != "." {
+            bpkg.core.print_line("next: cd ${target} && bpkg run test")
+        } else {
+            bpkg.core.print_line("next: bpkg run test")
+        }
+    }
+    0u8
+}
+
+// ── add / remove ────────────────────────────────────────────────────────────
+
+pub fn cmd_add(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], ["--dev"]) ?
+    if p.positionals.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg add requires at least one dependency spec" }
+    }
+    let dev: bool = has_bool(p.clone(), "--dev")
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let added: Vec<str> = []
+    let installed: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: bool = false
+    for spec in p.positionals.clone() {
+        let r: bpkg.project.AddResult = bpkg.project.add_dependency(cfg.clone(), dir.clone(), spec.clone(), dev)?
+        let fields: Vec<(str, str)> = []
+        fields.push(("name".clone(), bpkg.core.json_quote(r.dependency.name.clone())))
+        fields.push(("spec".clone(), bpkg.core.json_quote(r.dependency.raw.clone())))
+        fields.push(("dev".clone(), if dev { "true".clone() } else { "false".clone() }))
+        added.push(bpkg.core.json_map_raw(fields))
+        for n in r.result.installed.clone() {
+            installed.push(n.clone())
+        }
+        for n in r.result.removed.clone() {
+            removed.push(n.clone())
+        }
+        if r.result.changed {
+            changed = true
+        }
+        if !cfg.json {
+            bpkg.core.print_line("added ${r.dependency.name} (${r.dependency.raw})")
+            print_install_human(r.result)
+        }
+    }
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("added".clone(), bpkg.core.json_array_raw(added)))
+        fields.push(("installed".clone(), bpkg.core.json_str_list(installed)))
+        fields.push(("removed".clone(), bpkg.core.json_str_list(removed)))
+        fields.push(("changed".clone(), if changed { "true".clone() } else { "false".clone() }))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    }
+    0u8
+}
+
+fn cmd_remove_project(cfg: bpkg.config.Config, names: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let removed_deps: Vec<str> = []
+    let installed: Vec<str> = []
+    let removed_pkgs: Vec<str> = []
+    for name in names.clone() {
+        let r: bpkg.project.RemoveResult = bpkg.project.remove_dependency(cfg.clone(), dir.clone(), name.clone())?
+        removed_deps.push(bpkg.core.json_quote(name.clone()))
+        for n in r.result.installed.clone() {
+            installed.push(n.clone())
+        }
+        for n in r.result.removed.clone() {
+            removed_pkgs.push(n.clone())
+        }
+        if !cfg.json {
+            bpkg.core.print_line("removed ${name} (${r.dependency.raw})")
+            print_install_human(r.result)
+        }
+    }
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("removed".clone(), bpkg.core.json_array_raw(removed_deps)))
+        fields.push(("installed".clone(), bpkg.core.json_str_list(installed)))
+        fields.push(("removedPackages".clone(), bpkg.core.json_str_list(removed_pkgs)))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    }
+    0u8
+}
+
+pub fn cmd_remove(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], []) ?
+    if p.positionals.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg remove requires at least one package name" }
+    }
+    cmd_remove_project(cfg, p.positionals.clone())?
+}
+
+// ── install / update / uninstall ────────────────────────────────────────────
+
+fn global_result_json(r: bpkg.global.GlobalInstallResult) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("package".clone(), bpkg.global.global_package_to_json(r.package.clone())))
+    fields.push(("previousVersion".clone(), bpkg.core.json_quote(r.previous_version.clone())))
+    fields.push(("changed".clone(), if r.changed { "true".clone() } else { "false".clone() }))
+    fields.push(("alreadyInstalled".clone(), if r.already_installed { "true".clone() } else { "false".clone() }))
+    fields.push(("updated".clone(), if r.updated { "true".clone() } else { "false".clone() }))
+    bpkg.core.json_map_raw(fields)
+}
+
+fn print_global_result(cfg: bpkg.config.Config, r: bpkg.global.GlobalInstallResult) needs { std.sys.Stdio } {
+    if cfg.json {
+        return
+    }
+    if r.already_installed {
+        bpkg.core.print_line("${r.package.name}@${r.package.version} is already installed globally")
+        return
+    }
+    if r.updated {
+        if r.package.source == "git" && r.previous_version == r.package.version {
+            let short: str = if r.package.commit.len() >= 7u64 { r.package.commit[0u64..7u64].clone() } else { r.package.commit.clone() }
+            bpkg.core.print_line("updated ${r.package.name}@${r.package.version} (git commit ${short})")
+        } else {
+            bpkg.core.print_line("updated ${r.package.name}: ${r.previous_version} -> ${r.package.version}")
+        }
+    } else {
+        bpkg.core.print_line("installed ${r.package.name}@${r.package.version} globally")
+    }
+    let names: Vec<str> = []
+    for b in r.package.bins.clone() {
+        names.push(b.command.clone())
+    }
+    if names.len() > 0u64 {
+        bpkg.core.print_line("  commands: ${std.text.join(names, ", ")} (in ${bpkg.config.bin_dir(cfg.home.clone())})")
+    }
+}
+
+pub fn cmd_install(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], ["-g", "--global", "--frozen", "--force"]) ?
+    let global_mode: bool = has_bool(p.clone(), "-g") || has_bool(p.clone(), "--global")
+    let frozen: bool = has_bool(p.clone(), "--frozen")
+    let force: bool = has_bool(p.clone(), "--force")
+    if global_mode {
+        if p.positionals.len() == 0u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg install -g requires one or more package specs (registry name[@range] or git URL)" }
+        }
+        let exe: str = self_exe()?
+        let results: Vec<str> = []
+        for spec in p.positionals.clone() {
+            let r: bpkg.global.GlobalInstallResult = bpkg.global.install_global_spec(cfg.clone(), spec.clone(), exe.clone(), force)?
+            print_global_result(cfg.clone(), r.clone())
+            results.push(global_result_json(r))
+        }
+        if cfg.json {
+            emit_json(cfg, bpkg.core.json_array_raw(results))
+        }
+        return 0u8
+    }
+    if p.positionals.len() > 0u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg install does not accept package arguments; use `bpkg add` or `bpkg install -g`" }
+    }
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let r: bpkg.project.InstallResult = bpkg.project.install_project(cfg.clone(), dir.clone(), frozen)?
+    if cfg.json {
+        emit_json(cfg, install_result_json(r))
+    } else {
+        print_install_human(r)
+    }
+    0u8
+}
+
+pub fn cmd_update(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], ["-g", "--global"]) ?
+    let global_mode: bool = has_bool(p.clone(), "-g") || has_bool(p.clone(), "--global")
+    if global_mode {
+        if p.positionals.len() > 1u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg update -g accepts at most one package name" }
+        }
+        let exe: str = self_exe()?
+        let name_opt: str = if p.positionals.len() == 1u64 { p.positionals[0].clone() } else { "".clone() }
+        let results: Vec<bpkg.global.GlobalInstallResult> = bpkg.global.update_global(cfg.clone(), name_opt, exe)?
+        if results.len() == 0u64 && !cfg.json {
+            bpkg.core.print_line("no packages are installed globally")
+        }
+        let jsons: Vec<str> = []
+        for r in results.clone() {
+            print_global_result(cfg.clone(), r.clone())
+            jsons.push(global_result_json(r))
+        }
+        if cfg.json {
+            emit_json(cfg, bpkg.core.json_array_raw(jsons))
+        }
+        return 0u8
+    }
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let r: bpkg.project.InstallResult = bpkg.project.update_project(cfg.clone(), dir.clone(), p.positionals.clone())?
+    if cfg.json {
+        emit_json(cfg, install_result_json(r))
+    } else {
+        print_install_human(r)
+    }
+    0u8
+}
+
+pub fn cmd_uninstall(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], ["-g", "--global"]) ?
+    let global_mode: bool = has_bool(p.clone(), "-g") || has_bool(p.clone(), "--global")
+    if p.positionals.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg uninstall requires a package name" }
+    }
+    if global_mode {
+        let results: Vec<str> = []
+        for name in p.positionals.clone() {
+            let r: bpkg.global.GlobalUninstallResult = bpkg.global.uninstall_global(cfg.clone(), name.clone())?
+            if !cfg.json {
+                let bins: Vec<str> = r.removed_bins.clone()
+                bpkg.core.print_line("uninstalled ${r.name}@${r.version} (removed commands: ${std.text.join(bins, ", ")})")
+            }
+            let fields: Vec<(str, str)> = []
+            fields.push(("name".clone(), bpkg.core.json_quote(r.name.clone())))
+            fields.push(("version".clone(), bpkg.core.json_quote(r.version.clone())))
+            fields.push(("removedBins".clone(), bpkg.core.json_str_list(r.removed_bins.clone())))
+            results.push(bpkg.core.json_map_raw(fields))
+        }
+        if cfg.json {
+            emit_json(cfg, bpkg.core.json_array_raw(results))
+        }
+        return 0u8
+    }
+    cmd_remove_project(cfg, p.positionals.clone())?
+}
+
+// ── outdated / list / tree / why ────────────────────────────────────────────
+
+pub fn cmd_outdated(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let rows: Vec<bpkg.project.OutdatedRow> = bpkg.project.outdated_project(cfg.clone(), dir.clone())?
+    if cfg.json {
+        let jsons: Vec<str> = []
+        for r in rows.clone() {
+            let fields: Vec<(str, str)> = []
+            fields.push(("name".clone(), bpkg.core.json_quote(r.name.clone())))
+            fields.push(("current".clone(), bpkg.core.json_quote(r.current.clone())))
+            fields.push(("wanted".clone(), bpkg.core.json_quote(r.wanted.clone())))
+            fields.push(("latest".clone(), bpkg.core.json_quote(r.latest.clone())))
+            fields.push(("dev".clone(), if r.dev { "true".clone() } else { "false".clone() }))
+            fields.push(("source".clone(), bpkg.core.json_quote(r.source.clone())))
+            jsons.push(bpkg.core.json_map_raw(fields))
+        }
+        emit_json(cfg, bpkg.core.json_array_raw(jsons))
+        return 0u8
+    }
+    if rows.len() == 0u64 {
+        bpkg.core.print_line("all dependencies are up to date")
+        return 0u8
+    }
+    let table_rows: Vec<Vec<str>> = []
+    for r in rows {
+        let name: str = if r.dev { "${r.name} (dev)" } else { r.name.clone() }
+        table_rows.push([name, r.current.clone(), r.wanted.clone(), r.latest.clone()])
+    }
+    print_table(["Package", "Current", "Wanted", "Latest"], table_rows)
+    0u8
+}
+
+pub fn cmd_list(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], ["-g", "--global"]) ?
+    let global_mode: bool = has_bool(p.clone(), "-g") || has_bool(p.clone(), "--global")
+    if global_mode {
+        let pkgs: Vec<bpkg.global.GlobalPackage> = bpkg.global.list_global(cfg.home.clone())?
+        if cfg.json {
+            let jsons: Vec<str> = []
+            for gp in pkgs.clone() {
+                jsons.push(bpkg.global.global_package_to_json(gp))
+            }
+            emit_json(cfg, bpkg.core.json_array_raw(jsons))
+            return 0u8
+        }
+        if pkgs.len() == 0u64 {
+            bpkg.core.print_line("no packages are installed globally")
+            return 0u8
+        }
+        let rows: Vec<Vec<str>> = []
+        for gp in pkgs {
+            let cmds: Vec<str> = []
+            for b in gp.bins.clone() {
+                cmds.push(b.command.clone())
+            }
+            rows.push([gp.name.clone(), gp.version.clone(), std.text.join(cmds, ", "), gp.dir.clone()])
+        }
+        print_table(["Package", "Version", "Commands", "Directory"], rows)
+        return 0u8
+    }
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let rows: Vec<bpkg.project.ListRow> = bpkg.project.list_packages(dir.clone())?
+    if cfg.json {
+        let jsons: Vec<str> = []
+        for r in rows.clone() {
+            let fields: Vec<(str, str)> = []
+            fields.push(("name".clone(), bpkg.core.json_quote(r.name.clone())))
+            fields.push(("version".clone(), bpkg.core.json_quote(r.version.clone())))
+            fields.push(("source".clone(), bpkg.core.json_quote(r.source.clone())))
+            fields.push(("dev".clone(), if r.dev { "true".clone() } else { "false".clone() }))
+            fields.push(("direct".clone(), if r.direct { "true".clone() } else { "false".clone() }))
+            fields.push(("dependencies".clone(), bpkg.core.json_str_list(r.dependencies.clone())))
+            fields.push(("registry".clone(), bpkg.core.json_quote(r.registry.clone())))
+            fields.push(("path".clone(), bpkg.core.json_quote(r.path.clone())))
+            jsons.push(bpkg.core.json_map_raw(fields))
+        }
+        emit_json(cfg, bpkg.core.json_array_raw(jsons))
+        return 0u8
+    }
+    if rows.len() == 0u64 {
+        bpkg.core.print_line("no dependencies installed (run `bpkg install`)")
+        return 0u8
+    }
+    let table_rows: Vec<Vec<str>> = []
+    for r in rows {
+        let kind: str = if !r.direct {
+            "transitive".clone()
+        } else if r.dev {
+            "dev".clone()
+        } else {
+            "prod".clone()
+        }
+        let deps: Vec<str> = r.dependencies.clone()
+        table_rows.push([r.name.clone(), r.version.clone(), r.source.clone(), kind, std.text.join(deps, ", ")])
+    }
+    print_table(["Package", "Version", "Source", "Type", "Dependencies"], table_rows)
+    0u8
+}
+
+fn tree_node_json(n: bpkg.project.TreeNode) -> str {
+    let children: Vec<str> = []
+    for c in n.children.clone() {
+        children.push(tree_node_json(c))
+    }
+    let fields: Vec<(str, str)> = []
+    fields.push(("name".clone(), bpkg.core.json_quote(n.name.clone())))
+    fields.push(("version".clone(), bpkg.core.json_quote(n.version.clone())))
+    fields.push(("spec".clone(), bpkg.core.json_quote(n.spec.clone())))
+    fields.push(("dev".clone(), if n.dev { "true".clone() } else { "false".clone() }))
+    fields.push(("cycle".clone(), if n.cycle { "true".clone() } else { "false".clone() }))
+    fields.push(("children".clone(), bpkg.core.json_array_raw(children)))
+    bpkg.core.json_map_raw(fields)
+}
+
+fn print_tree_children(node: bpkg.project.TreeNode, prefix: str) needs { std.sys.Stdio } {
+    let kids: Vec<bpkg.project.TreeNode> = node.children.clone()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let child: bpkg.project.TreeNode = kids[i].clone()
+        let last: bool = i + 1u64 >= kids.len()
+        let branch: str = if last { "└── " } else { "├── " }
+        let line: str = "${prefix}${branch}${child.name}@${child.version}"
+        if child.dev {
+            line.push(" (dev)")
+        }
+        if child.spec.len() > 0u64 {
+            line.push(" [${child.spec}]")
+        }
+        if child.cycle {
+            line.push(" (cycle)")
+        }
+        bpkg.core.print_line(line)
+        let next_prefix: str = if last { "${prefix}    " } else { "${prefix}│   " }
+        print_tree_children(child, next_prefix)
+        i += 1u64
+    }
+}
+
+pub fn cmd_tree(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let root: bpkg.project.TreeNode = bpkg.project.tree_project(dir.clone())?
+    if cfg.json {
+        emit_json(cfg, tree_node_json(root))
+        return 0u8
+    }
+    bpkg.core.print_line("${root.name}@${root.version}")
+    print_tree_children(root, "")
+    0u8
+}
+
+pub fn cmd_why(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], []) ?
+    if p.positionals.len() != 1u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg why requires exactly one package name" }
+    }
+    let target: str = p.positionals[0].clone()
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let r: bpkg.project.WhyResult = bpkg.project.why_project(dir.clone(), target.clone())?
+    if !r.found {
+        fail bpkg.core.AppError { kind: "not_found", message: "package \"${target}\" is not in the dependency graph" }
+    }
+    if cfg.json {
+        let paths: Vec<str> = []
+        for path in r.paths.clone() {
+            paths.push(bpkg.core.json_str_list(path))
+        }
+        let fields: Vec<(str, str)> = []
+        fields.push(("name".clone(), bpkg.core.json_quote(r.name.clone())))
+        fields.push(("version".clone(), bpkg.core.json_quote(r.version.clone())))
+        fields.push(("direct".clone(), if r.direct { "true".clone() } else { "false".clone() }))
+        fields.push(("dev".clone(), if r.dev { "true".clone() } else { "false".clone() }))
+        fields.push(("spec".clone(), bpkg.core.json_quote(r.spec.clone())))
+        fields.push(("paths".clone(), bpkg.core.json_array_raw(paths)))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+        return 0u8
+    }
+    if r.direct {
+        let kind: str = if r.dev { "dev dependency" } else { "dependency" }
+        bpkg.core.print_line("${r.name}@${r.version} is a direct ${kind} (${r.spec})")
+    } else {
+        bpkg.core.print_line("${r.name}@${r.version} is a transitive dependency")
+    }
+    for path in r.paths.clone() {
+        let parts: Vec<str> = path.clone()
+        bpkg.core.print_line("  ${std.text.join(parts, " -> ")}")
+    }
+    0u8
+}
+
+// ── info / search ───────────────────────────────────────────────────────────
+
+fn split_name_version(raw: str) -> (str, str) {
+    let t: str = raw.trim().clone()
+    if bpkg.core.split_last(t.clone(), "@") is .Some(pair) {
+        return (pair.0.clone(), pair.1.clone())
+    }
+    (t.clone(), "".clone())
+}
+
+fn print_version_meta(m: bpkg.registry.VersionMeta) needs { std.sys.Stdio } {
+    bpkg.core.print_line("${m.name}@${m.version}${if m.yanked { " (yanked)" } else { "" }}")
+    if m.description.len() > 0u64 {
+        bpkg.core.print_line("  description: ${m.description}")
+    }
+    if m.license.len() > 0u64 {
+        bpkg.core.print_line("  license: ${m.license}")
+    }
+    if m.authors.len() > 0u64 {
+        bpkg.core.print_line("  authors: ${std.text.join(m.authors.clone(), ", ")}")
+    }
+    if m.repository.len() > 0u64 {
+        bpkg.core.print_line("  repository: ${m.repository}")
+    }
+    if m.homepage.len() > 0u64 {
+        bpkg.core.print_line("  homepage: ${m.homepage}")
+    }
+    if m.keywords.len() > 0u64 {
+        bpkg.core.print_line("  keywords: ${std.text.join(m.keywords.clone(), ", ")}")
+    }
+    if m.entry.len() > 0u64 {
+        bpkg.core.print_line("  entry: ${m.entry}")
+    }
+    if m.bin.len() > 0u64 {
+        let bins: Vec<str> = []
+        for b in m.bin.clone() {
+            bins.push("${b.command}=${b.entry}")
+        }
+        bpkg.core.print_line("  bin: ${std.text.join(bins, ", ")}")
+    }
+    if m.dependencies.len() > 0u64 {
+        let deps: Vec<str> = []
+        for d in m.dependencies.clone() {
+            deps.push("${d.name} ${d.raw}")
+        }
+        bpkg.core.print_line("  dependencies: ${std.text.join(deps, ", ")}")
+    }
+    if m.integrity.len() > 0u64 {
+        bpkg.core.print_line("  integrity: ${m.integrity}")
+    }
+    if m.published_at.len() > 0u64 {
+        bpkg.core.print_line("  published: ${m.published_at}${if m.publisher.len() > 0u64 { " by ${m.publisher}" } else { "" }}")
+    }
+}
+
+pub fn cmd_info(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], []) ?
+    if p.positionals.len() != 1u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg info requires exactly one package name" }
+    }
+    let pair = split_name_version(p.positionals[0].clone())
+    let name: str = pair.0.clone()
+    let version: str = pair.1.clone()
+    if !bpkg.core.is_valid_registry_name(name.clone()) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${name}\"" }
+    }
+    let info: bpkg.registry.PackageInfo = bpkg.registry.get_package_info(bpkg.config.client_options(cfg.clone()), name.clone())?
+    if version.len() > 0u64 {
+        for m in info.versions.clone() {
+            if m.version == version {
+                if cfg.json {
+                    emit_json(cfg, bpkg.registry.version_meta_to_json(m.clone()))
+                } else {
+                    print_version_meta(m.clone())
+                }
+                return 0u8
+            }
+        }
+        fail bpkg.core.AppError { kind: "not_found", message: "package \"${name}\" has no version \"${version}\"" }
+    }
+    if cfg.json {
+        emit_json(cfg, bpkg.registry.package_info_to_json(info.clone()))
+        return 0u8
+    }
+    bpkg.core.print_line("${info.name} (latest ${info.latest})")
+    if info.description.len() > 0u64 {
+        bpkg.core.print_line("  ${info.description}")
+    }
+    if info.license.len() > 0u64 {
+        bpkg.core.print_line("  license: ${info.license}")
+    }
+    if info.repository.len() > 0u64 {
+        bpkg.core.print_line("  repository: ${info.repository}")
+    }
+    if info.homepage.len() > 0u64 {
+        bpkg.core.print_line("  homepage: ${info.homepage}")
+    }
+    if info.keywords.len() > 0u64 {
+        bpkg.core.print_line("  keywords: ${std.text.join(info.keywords.clone(), ", ")}")
+    }
+    let vers: Vec<str> = []
+    for m in info.versions.clone() {
+        let v: str = if m.yanked { "${m.version} (yanked)" } else { m.version.clone() }
+        vers.push(v)
+    }
+    bpkg.core.print_line("  versions: ${std.text.join(vers, ", ")}")
+    if info.versions.len() > 0u64 {
+        bpkg.core.print_line("  latest details:")
+        print_version_meta(info.versions[0].clone())
+    }
+    0u8
+}
+
+pub fn cmd_search(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, ["--limit"], []) ?
+    if p.positionals.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg search requires a query" }
+    }
+    let limit: u64 = 20u64
+    if opt_val(p.clone(), "--limit") is .Some(v) {
+        limit = bpkg.core.parse_u64(v.trim().clone()) ?? fail bpkg.core.AppError { kind: "usage", message: "invalid --limit value \"${v}\"" }
+        if limit < 1u64 || limit > 100u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "--limit must be between 1 and 100" }
+        }
+    }
+    let query: str = std.text.join(p.positionals.clone(), " ")
+    let res: bpkg.registry.SearchResult = bpkg.registry.search_packages(bpkg.config.client_options(cfg.clone()), query.clone(), limit)?
+    if cfg.json {
+        emit_json(cfg, bpkg.registry.search_result_to_json(res.clone()))
+        return 0u8
+    }
+    if res.packages.len() == 0u64 {
+        bpkg.core.print_line("no packages found for \"${query}\"")
+        return 0u8
+    }
+    let rows: Vec<Vec<str>> = []
+    for s in res.packages.clone() {
+        rows.push([s.name.clone(), s.latest.clone(), s.description.clone()])
+    }
+    print_table(["Package", "Latest", "Description"], rows)
+    if res.total > res.packages.len() {
+        bpkg.core.print_line("${res.total} packages matched; showing ${res.packages.len()}")
+    }
+    0u8
+}
+
+// ── verify / publish / yank ─────────────────────────────────────────────────
+
+pub fn cmd_verify(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let issues: Vec<str> = bpkg.project.verify_project(cfg.clone(), dir.clone())?
+    let ok: bool = issues.len() == 0u64
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("ok".clone(), if ok { "true".clone() } else { "false".clone() }))
+        fields.push(("project".clone(), bpkg.core.json_quote(dir.clone())))
+        fields.push(("issues".clone(), bpkg.core.json_str_list(issues.clone())))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    } else if ok {
+        bpkg.core.print_line("ok: dependencies verified")
+    } else {
+        for issue in issues.clone() {
+            bpkg.core.print_line("error: ${issue}")
+        }
+        bpkg.core.print_line("verification failed with ${issues.len()} issue(s)")
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_publish(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], ["--dry-run"]) ?
+    let dry_run: bool = has_bool(p.clone(), "--dry-run")
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    if !spec.manifest_exists {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "bloodpkg.json not found in ${dir} (run `bpkg init`)" }
+    }
+    if !bpkg.core.is_valid_registry_name(spec.name.clone()) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package name \"${spec.name}\" is not a valid registry name (use lowercase letters, digits and underscores)" }
+    }
+    if spec.version.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "package.blood is missing a version; publishing requires a semver version" }
+    }
+    let _ = bpkg.versions.parse_version_strict(spec.version.clone()) catch {
+        e => fail bpkg.core.AppError { kind: "manifest_error", message: e.message }
+    }
+    for d in spec.manifest.dependencies.clone() {
+        if d.kind == "path" {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "dependencies[${d.name}]: path dependencies cannot be published; replace them with registry dependencies" }
+        }
+    }
+    for d in spec.manifest.dev_dependencies.clone() {
+        if d.kind == "path" {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "devDependencies[${d.name}]: path dependencies cannot be published" }
+        }
+    }
+    for b in spec.bin.clone() {
+        if bpkg.core.is_reserved_command(b.command.clone()) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "bin command \"${b.command}\" is reserved" }
+        }
+    }
+    let bytes: Vec<u8> = bpkg.archive.create_package_zip(dir.clone(), spec.manifest.files.clone())?
+    let integrity: str = bpkg.core.hash_bytes(bytes.clone())
+    let size: u64 = bytes.len()
+    if dry_run {
+        if cfg.json {
+            let fields: Vec<(str, str)> = []
+            fields.push(("dryRun".clone(), "true".clone()))
+            fields.push(("name".clone(), bpkg.core.json_quote(spec.name.clone())))
+            fields.push(("version".clone(), bpkg.core.json_quote(spec.version.clone())))
+            fields.push(("integrity".clone(), bpkg.core.json_quote(integrity.clone())))
+            fields.push(("size".clone(), "${size}"))
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line("would publish ${spec.name}@${spec.version}")
+            bpkg.core.print_line("  size: ${size} bytes")
+            bpkg.core.print_line("  integrity: ${integrity}")
+        }
+        return 0u8
+    }
+    if cfg.offline {
+        fail bpkg.core.AppError { kind: "offline", message: "publish requires network access" }
+    }
+    if cfg.token.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "auth_error", message: "not logged in to ${cfg.registry} (run `bpkg login --token TOKEN`)" }
+    }
+    let meta: bpkg.registry.VersionMeta = bpkg.registry.publish_archive(bpkg.config.client_options(cfg.clone()), spec.name.clone(), spec.version.clone(), bytes)?
+    if cfg.json {
+        emit_json(cfg, bpkg.registry.version_meta_to_json(meta.clone()))
+    } else {
+        bpkg.core.print_line("published ${meta.name}@${meta.version} (${meta.size} bytes, ${meta.integrity})")
+    }
+    0u8
+}
+
+fn cmd_yank_impl(cfg: bpkg.config.Config, args: Vec<str>, yanked: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, [], []) ?
+    if p.positionals.len() != 1u64 {
+        fail bpkg.core.AppError { kind: "usage", message: "bpkg ${if yanked { "yank" } else { "unyank" }} requires <name>[@version]" }
+    }
+    let pair = split_name_version(p.positionals[0].clone())
+    let name: str = pair.0.clone()
+    let version: str = pair.1.clone()
+    if !bpkg.core.is_valid_registry_name(name.clone()) {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${name}\"" }
+    }
+    let copts: bpkg.registry.ClientOptions = bpkg.config.client_options(cfg.clone())
+    if version.len() == 0u64 {
+        let info: bpkg.registry.PackageInfo = bpkg.registry.get_package_info(copts.clone(), name.clone())?
+        let meta: bpkg.registry.VersionMeta = match bpkg.registry.pick_latest(info.versions.clone()) {
+            .Some(m) => m,
+            .None => fail bpkg.core.AppError { kind: "not_found", message: "package \"${name}\" has no versions" },
+        }
+        version = meta.version.clone()
+    } else {
+        let _ = bpkg.versions.parse_version_strict(version.clone()) catch {
+            e => fail bpkg.core.AppError { kind: "manifest_error", message: e.message }
+        }
+    }
+    let meta: bpkg.registry.VersionMeta = bpkg.registry.set_yanked(copts, name.clone(), version.clone(), yanked)?
+    if cfg.json {
+        emit_json(cfg, bpkg.registry.version_meta_to_json(meta.clone()))
+    } else {
+        bpkg.core.print_line("${if yanked { "yanked" } else { "unyanked" }} ${meta.name}@${meta.version}")
+    }
+    0u8
+}
+
+pub fn cmd_yank(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    cmd_yank_impl(cfg, args, true)?
+}
+
+pub fn cmd_unyank(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    cmd_yank_impl(cfg, args, false)?
+}
+
+// ── login / logout / whoami ─────────────────────────────────────────────────
+
+pub fn cmd_login(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    if !cfg.token_explicit || cfg.token.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "auth_error", message: "provide a token with --token TOKEN (or set BPKG_TOKEN)" }
+    }
+    let user: str = bpkg.registry.whoami(bpkg.config.client_options(cfg.clone()))?
+    bpkg.config.save_token(cfg.home.clone(), cfg.registry.clone(), cfg.token.clone())?
+    bpkg.config.set_saved_registry(cfg.home.clone(), cfg.registry.clone())?
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("loggedIn".clone(), "true".clone()))
+        fields.push(("registry".clone(), bpkg.core.json_quote(cfg.registry.clone())))
+        fields.push(("user".clone(), bpkg.core.json_quote(user.clone())))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    } else {
+        bpkg.core.print_line("logged in to ${cfg.registry} as ${user}")
+    }
+    0u8
+}
+
+pub fn cmd_logout(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    let removed: bool = bpkg.config.remove_token(cfg.home.clone(), cfg.registry.clone())?
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("registry".clone(), bpkg.core.json_quote(cfg.registry.clone())))
+        fields.push(("removed".clone(), if removed { "true".clone() } else { "false".clone() }))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    } else if removed {
+        bpkg.core.print_line("logged out of ${cfg.registry}")
+    } else {
+        bpkg.core.print_line("not logged in to ${cfg.registry}")
+    }
+    0u8
+}
+
+pub fn cmd_whoami(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    let user: str = bpkg.registry.whoami(bpkg.config.client_options(cfg.clone()))?
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("registry".clone(), bpkg.core.json_quote(cfg.registry.clone())))
+        fields.push(("user".clone(), bpkg.core.json_quote(user.clone())))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    } else {
+        bpkg.core.print_line(user)
+    }
+    0u8
+}
+
+// ── config ──────────────────────────────────────────────────────────────────
+
+fn config_value(cfg: bpkg.config.Config, key: str) -> Option<str> {
+    if key == "registry" {
+        return .Some(cfg.registry.clone())
+    }
+    if key == "offline" {
+        return .Some(if cfg.offline { "true".clone() } else { "false".clone() })
+    }
+    if key == "home" {
+        return .Some(cfg.home.clone())
+    }
+    if key == "token" {
+        return .Some(bpkg.config.mask_token(cfg.token.clone()))
+    }
+    .None
+}
+
+pub fn cmd_config(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let sub: str = if args.len() == 0u64 { "list".clone() } else { args[0].clone() }
+    let rest: Vec<str> = if args.len() > 1u64 { args[1u64..args.len()].to_vec() } else { [] }
+    if sub == "list" {
+        let p: ParsedArgs = parse_args(rest, [], [])?
+        if p.positionals.len() > 0u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg config list takes no arguments" }
+        }
+        if cfg.json {
+            let fields: Vec<(str, str)> = []
+            fields.push(("home".clone(), bpkg.core.json_quote(cfg.home.clone())))
+            fields.push(("registry".clone(), bpkg.core.json_quote(cfg.registry.clone())))
+            fields.push(("offline".clone(), if cfg.offline { "true".clone() } else { "false".clone() }))
+            fields.push(("token".clone(), bpkg.core.json_quote(bpkg.config.mask_token(cfg.token.clone()))))
+            fields.push(("configPath".clone(), bpkg.core.json_quote(bpkg.config.config_path(cfg.home.clone()))))
+            fields.push(("credentialsPath".clone(), bpkg.core.json_quote(bpkg.config.credentials_path(cfg.home.clone()))))
+            fields.push(("cacheDir".clone(), bpkg.core.json_quote(bpkg.config.cache_dir(cfg.home.clone()))))
+            fields.push(("globalDir".clone(), bpkg.core.json_quote(bpkg.config.global_dir(cfg.home.clone()))))
+            fields.push(("binDir".clone(), bpkg.core.json_quote(bpkg.config.bin_dir(cfg.home.clone()))))
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line("home = ${cfg.home}")
+            bpkg.core.print_line("registry = ${cfg.registry}")
+            bpkg.core.print_line("offline = ${if cfg.offline { "true" } else { "false" }}")
+            bpkg.core.print_line("token = ${if cfg.token.len() > 0u64 { bpkg.config.mask_token(cfg.token.clone()) } else { "(none)" }}")
+            bpkg.core.print_line("config = ${bpkg.config.config_path(cfg.home.clone())}")
+            bpkg.core.print_line("credentials = ${bpkg.config.credentials_path(cfg.home.clone())}")
+            bpkg.core.print_line("cache = ${bpkg.config.cache_dir(cfg.home.clone())}")
+            bpkg.core.print_line("global = ${bpkg.config.global_dir(cfg.home.clone())}")
+            bpkg.core.print_line("bin = ${bpkg.config.bin_dir(cfg.home.clone())}")
+        }
+        return 0u8
+    }
+    if sub == "get" {
+        let p: ParsedArgs = parse_args(rest, [], [])?
+        if p.positionals.len() != 1u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg config get requires a key" }
+        }
+        let key: str = p.positionals[0].clone()
+        let val_opt: Option<str> = config_value(cfg.clone(), key.clone())
+        let val: str = match val_opt {
+            .Some(v) => v,
+            .None => fail bpkg.core.AppError { kind: "usage", message: "unknown config key \"${key}\" (keys: registry, offline, home, token)" },
+        }
+        if cfg.json {
+            let fields: Vec<(str, str)> = []
+            fields.push(("key".clone(), bpkg.core.json_quote(key.clone())))
+            fields.push(("value".clone(), bpkg.core.json_quote(val.clone())))
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line(val)
+        }
+        return 0u8
+    }
+    if sub == "set" {
+        let p: ParsedArgs = parse_args(rest, [], [])?
+        if p.positionals.len() != 2u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "bpkg config set requires <key> <value>" }
+        }
+        let key: str = p.positionals[0].clone()
+        let value: str = p.positionals[1].clone()
+        if key == "registry" {
+            let norm: str = bpkg.registry.normalize_registry_url(value.clone())?
+            bpkg.config.set_saved_registry(cfg.home.clone(), norm.clone())?
+            if cfg.json {
+                let fields: Vec<(str, str)> = [("key".clone(), bpkg.core.json_quote(key.clone())), ("value".clone(), bpkg.core.json_quote(norm.clone()))]
+                emit_json(cfg, bpkg.core.json_map_raw(fields))
+            } else {
+                bpkg.core.print_line("set ${key} = ${norm}")
+            }
+            return 0u8
+        }
+        if key == "offline" {
+            let low: str = bpkg.core.lower_ascii(value.trim().clone())
+            let off: bool = low == "true" || low == "1" || low == "yes" || low == "on"
+            let valid: bool = off || low == "false" || low == "0" || low == "no" || low == "off"
+            if !valid {
+                fail bpkg.core.AppError { kind: "usage", message: "offline must be true or false" }
+            }
+            bpkg.config.set_saved_offline(cfg.home.clone(), off)?
+            if cfg.json {
+                let fields: Vec<(str, str)> = [("key".clone(), bpkg.core.json_quote(key.clone())), ("value".clone(), bpkg.core.json_quote(if off { "true".clone() } else { "false".clone() }))]
+                emit_json(cfg, bpkg.core.json_map_raw(fields))
+            } else {
+                bpkg.core.print_line("set ${key} = ${if off { "true" } else { "false" }}")
+            }
+            return 0u8
+        }
+        fail bpkg.core.AppError { kind: "usage", message: "cannot set config key \"${key}\" (settable keys: registry, offline)" }
+    }
+    if sub == "path" {
+        let p: ParsedArgs = parse_args(rest, [], [])?
+        let what: str = if p.positionals.len() > 0u64 { p.positionals[0].clone() } else { "home".clone() }
+        let val: str = if what == "home" {
+            cfg.home.clone()
+        } else if what == "config" {
+            bpkg.config.config_path(cfg.home.clone())
+        } else if what == "credentials" {
+            bpkg.config.credentials_path(cfg.home.clone())
+        } else if what == "cache" {
+            bpkg.config.cache_dir(cfg.home.clone())
+        } else if what == "global" {
+            bpkg.config.global_dir(cfg.home.clone())
+        } else if what == "bin" {
+            bpkg.config.bin_dir(cfg.home.clone())
+        } else if what == "registry" {
+            bpkg.config.registry_data_dir(cfg.home.clone())
+        } else {
+            fail bpkg.core.AppError { kind: "usage", message: "unknown path \"${what}\" (home, config, credentials, cache, global, bin, registry)" }
+        }
+        if cfg.json {
+            let fields: Vec<(str, str)> = [("what".clone(), bpkg.core.json_quote(what.clone())), ("path".clone(), bpkg.core.json_quote(val.clone()))]
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line(val)
+        }
+        return 0u8
+    }
+    fail bpkg.core.AppError { kind: "usage", message: "unknown config subcommand \"${sub}\" (use list, get, set, or path)" }
+}
+
+// ── registry serve / token / path ───────────────────────────────────────────
+
+pub fn prepare_serve(cfg: bpkg.config.Config, args: Vec<str>) -> ServePlan needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, ["--data", "--host", "--port", "--token"], []) ?
+    let data_dir: str = bpkg.config.registry_data_dir(cfg.home.clone())
+    if opt_val(p.clone(), "--data") is .Some(d) {
+        let cwd: str = bpkg.project.current_dir()?
+        data_dir = if bpkg.core.is_abs_path(d.clone()) {
+            bpkg.core.clean_rel(d.clone())
+        } else {
+            bpkg.core.clean_rel(bpkg.core.path_join(cwd.clone(), d.clone()))
+        }
+    }
+    let host: str = "127.0.0.1".clone()
+    if opt_val(p.clone(), "--host") is .Some(h) {
+        let hh: str = h.trim().clone()
+        if hh == "0.0.0.0" {
+            host = "0.0.0.0".clone()
+        } else if hh == "127.0.0.1" || hh == "localhost" {
+            host = "127.0.0.1".clone()
+        } else {
+            fail bpkg.core.AppError { kind: "usage", message: "--host must be 127.0.0.1, localhost, or 0.0.0.0" }
+        }
+    }
+    let port: u16 = 8787u16
+    if opt_val(p.clone(), "--port") is .Some(ps) {
+        let pv: u64 = bpkg.core.parse_u64(ps.trim().clone()) ?? fail bpkg.core.AppError { kind: "usage", message: "invalid --port value \"${ps}\"" }
+        if pv < 1u64 || pv > 65535u64 {
+            fail bpkg.core.AppError { kind: "usage", message: "--port must be between 1 and 65535" }
+        }
+        port = pv.to_u16()
+    }
+    let explicit_token: str = opt_val(p.clone(), "--token") ?? "".clone()
+    let prep: bpkg.registry.PreparedRegistry = bpkg.registry.prepare_registry(data_dir.clone(), explicit_token)?
+    let token_path: str = bpkg.core.path_join(prep.data_dir.clone(), "admin.token")
+    ServePlan { data_dir: prep.data_dir.clone(), token: prep.token.clone(), host, port, token_created: prep.token_created, token_path }
+}
+
+pub fn print_serve_banner(cfg: bpkg.config.Config, plan: ServePlan) needs { std.sys.Stdio } {
+    let url: str = "http://${plan.host}:${plan.port}"
+    if cfg.json {
+        let fields: Vec<(str, str)> = []
+        fields.push(("status".clone(), "\"listening\"".clone()))
+        fields.push(("url".clone(), bpkg.core.json_quote(url.clone())))
+        fields.push(("dataDir".clone(), bpkg.core.json_quote(plan.data_dir.clone())))
+        fields.push(("tokenCreated".clone(), if plan.token_created { "true".clone() } else { "false".clone() }))
+        fields.push(("tokenPath".clone(), bpkg.core.json_quote(plan.token_path.clone())))
+        bpkg.core.print_line(bpkg.core.json_map_raw(fields))
+    } else {
+        bpkg.core.print_line("BloodPackages registry listening on ${url}")
+        bpkg.core.print_line("  data: ${plan.data_dir}")
+        if plan.token_created {
+            bpkg.core.print_line("  admin token created and stored in ${plan.token_path}")
+        } else {
+            bpkg.core.print_line("  admin token stored in ${plan.token_path}")
+        }
+        bpkg.core.print_line("  use `bpkg registry token --data ${plan.data_dir}` to print the token")
+    }
+}
+
+fn registry_data_arg(cfg: bpkg.config.Config, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { bpkg.core.AppError } {
+    let p: ParsedArgs = parse_args(args, ["--data"], [])?
+    if opt_val(p.clone(), "--data") is .Some(d) {
+        if bpkg.core.is_abs_path(d.clone()) {
+            return bpkg.core.clean_rel(d.clone())
+        }
+        return bpkg.core.clean_rel(bpkg.core.path_join(bpkg.project.current_dir()?, d.clone()))
+    }
+    bpkg.config.registry_data_dir(cfg.home.clone())
+}
+
+pub fn cmd_registry(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let sub: str = if args.len() == 0u64 { "".clone() } else { args[0].clone() }
+    let rest: Vec<str> = if args.len() > 1u64 { args[1u64..args.len()].to_vec() } else { [] }
+    if sub == "token" {
+        let data: str = registry_data_arg(cfg.clone(), rest)?
+        let token_path: str = bpkg.core.path_join(data.clone(), "admin.token")
+        if !bpkg.core.fs_exists(token_path.clone()) {
+            fail bpkg.core.AppError { kind: "not_found", message: "registry is not initialized at ${data} (run `bpkg registry serve --data ${data}`)" }
+        }
+        let tok: str = bpkg.core.fs_read_text(token_path.clone())?.trim().clone()
+        if cfg.json {
+            let fields: Vec<(str, str)> = [("dataDir".clone(), bpkg.core.json_quote(data.clone())), ("token".clone(), bpkg.core.json_quote(tok.clone()))]
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line(tok)
+        }
+        return 0u8
+    }
+    if sub == "path" {
+        let data: str = registry_data_arg(cfg.clone(), rest)?
+        if cfg.json {
+            let fields: Vec<(str, str)> = [("dataDir".clone(), bpkg.core.json_quote(data.clone()))]
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line(data)
+        }
+        return 0u8
+    }
+    if sub == "serve" {
+        fail bpkg.core.AppError { kind: "usage", message: "internal: registry serve is handled by the main entry point" }
+    }
+    fail bpkg.core.AppError { kind: "usage", message: "unknown registry subcommand \"${sub}\" (use serve, token, or path)" }
+}
+
+// ── cache ───────────────────────────────────────────────────────────────────
+
+fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path.clone()) catch { _ => return 0u64 }
+    st.len
+}
+
+fn dir_stats(root: str) -> (u64, u64) needs { std.sys.Fs } {
+    if !bpkg.core.fs_is_dir(root.clone()) {
+        return (0u64, 0u64)
+    }
+    let entries = bpkg.core.fs_list(root.clone()) catch { _ => return (0u64, 0u64) }
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    for e in entries {
+        let path: str = bpkg.core.path_join(root.clone(), e.name.clone())
+        match e.kind {
+            .Dir => {
+                let sub = dir_stats(path.clone())
+                files += sub.0
+                bytes += sub.1
+            }
+            .File => {
+                files += 1u64
+                bytes += file_len(path.clone())
+            }
+            _ => {}
+        }
+    }
+    (files, bytes)
+}
+
+fn collect_cache_files(root: str, prefix: str, mut out: Vec<(str, u64)>) needs { std.sys.Fs } {
+    if !bpkg.core.fs_is_dir(root.clone()) {
+        return
+    }
+    let entries = bpkg.core.fs_list(root.clone()) catch { _ => return }
+    for e in entries {
+        let rel: str = if prefix.len() == 0u64 { e.name.clone() } else { "${prefix}/${e.name.clone()}" }
+        let path: str = bpkg.core.path_join(root.clone(), e.name.clone())
+        match e.kind {
+            .Dir => collect_cache_files(path, rel, mut out),
+            .File => {
+                out.push((rel, file_len(path)))
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn cmd_cache(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let sub: str = if args.len() == 0u64 { "info".clone() } else { args[0].clone() }
+    let rest: Vec<str> = if args.len() > 1u64 { args[1u64..args.len()].to_vec() } else { [] }
+    let cache: str = bpkg.config.cache_dir(cfg.home.clone())
+    if sub == "dir" {
+        let _ = parse_args(rest, [], [])?
+        if cfg.json {
+            let fields: Vec<(str, str)> = [("cacheDir".clone(), bpkg.core.json_quote(cache.clone()))]
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line(cache)
+        }
+        return 0u8
+    }
+    if sub == "info" {
+        let _ = parse_args(rest, [], [])?
+        let a = dir_stats(bpkg.core.path_join(cache.clone(), "archives"))
+        let s = dir_stats(bpkg.core.path_join(cache.clone(), "src"))
+        let m = dir_stats(bpkg.core.path_join(cache.clone(), "meta"))
+        let t = dir_stats(bpkg.core.path_join(cache.clone(), "tmp"))
+        let g = dir_stats(bpkg.core.path_join(cache.clone(), "git"))
+        let total: u64 = a.1 + s.1 + m.1 + t.1 + g.1
+        if cfg.json {
+            let fields: Vec<(str, str)> = []
+            fields.push(("cacheDir".clone(), bpkg.core.json_quote(cache.clone())))
+            fields.push(("archives".clone(), "${a.0}"))
+            fields.push(("sources".clone(), "${s.0}"))
+            fields.push(("metadata".clone(), "${m.0}"))
+            fields.push(("git".clone(), "${g.0}"))
+            fields.push(("bytes".clone(), "${total}"))
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line("cache: ${cache}")
+            bpkg.core.print_line("  archives: ${a.0} file(s), ${a.1} bytes")
+            bpkg.core.print_line("  sources: ${s.0} file(s), ${s.1} bytes")
+            bpkg.core.print_line("  metadata: ${m.0} file(s), ${m.1} bytes")
+            bpkg.core.print_line("  git: ${g.0} file(s), ${g.1} bytes")
+            bpkg.core.print_line("  total: ${total} bytes")
+        }
+        return 0u8
+    }
+    if sub == "list" {
+        let _ = parse_args(rest, [], [])?
+        let files: Vec<(str, u64)> = []
+        collect_cache_files(bpkg.core.path_join(cache.clone(), "archives"), "", mut files)
+        if cfg.json {
+            let jsons: Vec<str> = []
+            for (rel, sz) in files.clone() {
+                let fields: Vec<(str, str)> = [("path".clone(), bpkg.core.json_quote(rel.clone())), ("bytes".clone(), "${sz}")]
+                jsons.push(bpkg.core.json_map_raw(fields))
+            }
+            emit_json(cfg, bpkg.core.json_array_raw(jsons))
+        } else if files.len() == 0u64 {
+            bpkg.core.print_line("no cached archives")
+        } else {
+            let rows: Vec<Vec<str>> = []
+            for (rel, sz) in files {
+                rows.push([rel.clone(), "${sz}".clone()])
+            }
+            print_table(["Archive", "Bytes"], rows)
+        }
+        return 0u8
+    }
+    if sub == "clean" {
+        let p: ParsedArgs = parse_args(rest, [], ["--all", "--archives", "--src", "--meta", "--tmp", "--git"]) ?
+        let all: bool = has_bool(p.clone(), "--all") || (p.bools.len() == 0u64)
+        let targets: Vec<str> = []
+        if all || has_bool(p.clone(), "--archives") {
+            targets.push("archives".clone())
+        }
+        if all || has_bool(p.clone(), "--src") {
+            targets.push("src".clone())
+        }
+        if all || has_bool(p.clone(), "--meta") {
+            targets.push("meta".clone())
+        }
+        if all || has_bool(p.clone(), "--tmp") {
+            targets.push("tmp".clone())
+        }
+        if all || has_bool(p.clone(), "--git") {
+            targets.push("git".clone())
+        }
+        let removed: Vec<str> = []
+        for t in targets {
+            let path: str = bpkg.core.path_join(cache.clone(), t.clone())
+            if bpkg.core.fs_exists(path.clone()) {
+                bpkg.core.fs_remove_tree(path.clone())?
+            }
+            removed.push(t.clone())
+        }
+        if cfg.json {
+            let fields: Vec<(str, str)> = [("removed".clone(), bpkg.core.json_str_list(removed.clone()))]
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line("cleaned cache: ${std.text.join(removed, ", ")}")
+        }
+        return 0u8
+    }
+    fail bpkg.core.AppError { kind: "usage", message: "unknown cache subcommand \"${sub}\" (use info, list, clean, or dir)" }
+}
+
+// ── doctor ──────────────────────────────────────────────────────────────────
+
+fn blood_version() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run(cmd) catch { _ => return "".clone() }
+    out.stdout.trim().clone()
+}
+
+fn check_json(c: Check) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("name".clone(), bpkg.core.json_quote(c.name.clone())))
+    fields.push(("status".clone(), bpkg.core.json_quote(c.status.clone())))
+    fields.push(("detail".clone(), bpkg.core.json_quote(c.detail.clone())))
+    bpkg.core.json_map_raw(fields)
+}
+
+pub fn cmd_doctor(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    let _ = parse_args(args, [], [])?
+    let checks: Vec<Check> = []
+    let failed: bool = false
+    checks.push(Check { name: "home".clone(), status: "ok".clone(), detail: cfg.home.clone() })
+    if !bpkg.core.fs_is_dir(cfg.home.clone()) {
+        checks.push(Check { name: "home-directory".clone(), status: "warn".clone(), detail: "home directory does not exist yet; it will be created on first write".clone() })
+    }
+    if cfg.offline {
+        checks.push(Check { name: "registry".clone(), status: "warn".clone(), detail: "offline mode enabled; skipped reachability check for ${cfg.registry}".clone() })
+    } else if bpkg.registry.registry_health(bpkg.config.client_options(cfg.clone())) {
+        checks.push(Check { name: "registry".clone(), status: "ok".clone(), detail: "${cfg.registry} is reachable".clone() })
+    } else {
+        failed = true
+        checks.push(Check { name: "registry".clone(), status: "fail".clone(), detail: "cannot reach ${cfg.registry} (is `bpkg registry serve` running?)".clone() })
+    }
+    if cfg.token.len() > 0u64 {
+        checks.push(Check { name: "auth".clone(), status: "ok".clone(), detail: "token available for ${cfg.registry} (${bpkg.config.mask_token(cfg.token.clone())})".clone() })
+    } else {
+        checks.push(Check { name: "auth".clone(), status: "warn".clone(), detail: "not logged in to ${cfg.registry} (run `bpkg login --token TOKEN`)".clone() })
+    }
+    let a = dir_stats(bpkg.core.path_join(bpkg.config.cache_dir(cfg.home.clone()), "archives"))
+    let s = dir_stats(bpkg.core.path_join(bpkg.config.cache_dir(cfg.home.clone()), "src"))
+    checks.push(Check { name: "cache".clone(), status: "ok".clone(), detail: "${a.0} archive(s), ${s.0} extracted file(s)".clone() })
+    let state_res: Result<bpkg.global.GlobalState, bpkg.core.AppError> = try bpkg.global.load_state(cfg.home.clone())
+    match state_res {
+        .Ok(st) => checks.push(Check { name: "global-state".clone(), status: "ok".clone(), detail: "${st.packages.len()} package(s) installed globally".clone() }),
+        .Err(e) => {
+            failed = true
+            checks.push(Check { name: "global-state".clone(), status: "fail".clone(), detail: e.message.clone() })
+        },
+    }
+    let bv: str = blood_version()
+    if bv.len() > 0u64 {
+        checks.push(Check { name: "blood".clone(), status: "ok".clone(), detail: bv.clone() })
+    } else {
+        checks.push(Check { name: "blood".clone(), status: "warn".clone(), detail: "`blood --version` failed; is the Blood compiler on PATH?".clone() })
+    }
+    let cwd: str = bpkg.project.current_dir()?
+    let proj_dir: str = bpkg.project.find_project_dir(cwd.clone()) catch { _ => "".clone() }
+    let project_name: str = "".clone()
+    if proj_dir.len() > 0u64 {
+        let spec_res: Result<bpkg.manifest.PackageSpec, bpkg.core.AppError> = try bpkg.manifest.load_package_spec(proj_dir.clone())
+        match spec_res {
+            .Err(e) => {
+                failed = true
+                checks.push(Check { name: "project".clone(), status: "fail".clone(), detail: e.message.clone() })
+            },
+            .Ok(spec) => {
+                project_name = spec.name.clone()
+                checks.push(Check { name: "project".clone(), status: "ok".clone(), detail: "${spec.name}@${spec.version} in ${proj_dir}".clone() })
+                let lock_opt: Option<bpkg.lockfile.LockFile> = bpkg.lockfile.load_lock(proj_dir.clone()) catch { _ => .None }
+                if lock_opt is .Some(lock) {
+                    checks.push(Check { name: "lockfile".clone(), status: "ok".clone(), detail: "bloodpkg.lock with ${lock.packages.len()} package(s)".clone() })
+                } else {
+                    checks.push(Check { name: "lockfile".clone(), status: "warn".clone(), detail: "bloodpkg.lock is missing (run `bpkg install`)".clone() })
+                }
+                let verify_res: Result<Vec<str>, bpkg.core.AppError> = try bpkg.project.verify_project(cfg.clone(), proj_dir.clone())
+                match verify_res {
+                    .Err(e) => {
+                        failed = true
+                        checks.push(Check { name: "project-verify".clone(), status: "fail".clone(), detail: e.message.clone() })
+                    },
+                    .Ok(issues) => {
+                        if issues.len() == 0u64 {
+                            checks.push(Check { name: "project-verify".clone(), status: "ok".clone(), detail: "vendored dependencies match bloodpkg.lock".clone() })
+                        } else {
+                            failed = true
+                            for issue in issues.clone() {
+                                checks.push(Check { name: "project-verify".clone(), status: "fail".clone(), detail: issue.clone() })
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    } else {
+        checks.push(Check { name: "project".clone(), status: "ok".clone(), detail: "not inside a Blood project".clone() })
+    }
+    if cfg.json {
+        let jsons: Vec<str> = []
+        for c in checks.clone() {
+            jsons.push(check_json(c))
+        }
+        let fields: Vec<(str, str)> = []
+        fields.push(("ok".clone(), if failed { "false".clone() } else { "true".clone() }))
+        fields.push(("checks".clone(), bpkg.core.json_array_raw(jsons)))
+        fields.push(("project".clone(), bpkg.core.json_quote(project_name.clone())))
+        emit_json(cfg, bpkg.core.json_map_raw(fields))
+    } else {
+        for c in checks.clone() {
+            bpkg.core.print_line("[${c.status}] ${c.name}: ${c.detail}")
+        }
+        if failed {
+            bpkg.core.print_line("doctor found problems")
+        } else {
+            bpkg.core.print_line("doctor: all checks passed")
+        }
+    }
+    if failed { 1u8 } else { 0u8 }
+}
+
+// ── run / exec ──────────────────────────────────────────────────────────────
+
+pub fn cmd_run(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    if args.len() > 0u64 && (args[0] == "--help" || args[0] == "-h") {
+        bpkg.core.print_line(bpkg.help.command_help("run".clone()))
+        return 0u8
+    }
+    let dir: str = bpkg.project.find_project_dir(bpkg.project.current_dir()?)?
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone())?
+    if args.len() == 0u64 {
+        if spec.manifest.scripts.len() == 0u64 {
+            bpkg.core.print_line("no scripts defined in bloodpkg.json")
+            return 0u8
+        }
+        bpkg.core.print_line("available scripts:")
+        for s in spec.manifest.scripts.clone() {
+            bpkg.core.print_line("  ${s.name}: ${s.command}")
+        }
+        return 0u8
+    }
+    let script_name: str = args[0].clone()
+    let script_opt: Option<bpkg.manifest.ScriptEntry> = bpkg.manifest.find_script(spec.manifest.scripts.clone(), script_name.clone())
+    let script: bpkg.manifest.ScriptEntry = match script_opt {
+        .Some(s) => s,
+        .None => {
+            let names: Vec<str> = []
+            for s in spec.manifest.scripts.clone() {
+                names.push(s.name.clone())
+            }
+            if names.len() == 0u64 {
+                fail bpkg.core.AppError { kind: "not_found", message: "script \"${script_name}\" not found (bloodpkg.json has no scripts)" }
+            }
+            fail bpkg.core.AppError { kind: "not_found", message: "script \"${script_name}\" not found (available: ${std.text.join(names, ", ")})" }
+        },
+    }
+    let cmdline: str = script.command.clone()
+    let k: u64 = 1u64
+    while k < args.len() {
+        cmdline = "${cmdline} ${std.os.shell_quote(args[k].clone())}"
+        k += 1u64
+    }
+    let cmd = std.sys.shell_command(cmdline.clone())
+    std.sys.in_dir(mut cmd, dir.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch {
+        _ => fail bpkg.core.AppError { kind: "io_error", message: "cannot run script \"${script_name}\"" }
+    }
+    let out = child.close() catch {
+        _ => fail bpkg.core.AppError { kind: "io_error", message: "failed while running script \"${script_name}\"" }
+    }
+    match out.status {
+        .Code { code } => code,
+        _ => 1u8,
+    }
+}
+
+pub fn cmd_exec(cfg: bpkg.config.Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bpkg.core.AppError } {
+    if args.len() == 0u64 {
+        bpkg.core.print_line(bpkg.help.command_help("exec".clone()))
+        return 0u8
+    }
+    if args[0] == "--help" || args[0] == "-h" {
+        bpkg.core.print_line(bpkg.help.command_help("exec".clone()))
+        return 0u8
+    }
+    let command: str = args[0].clone()
+    let rest: Vec<str> = if args.len() > 1u64 { args[1u64..args.len()].to_vec() } else { [] }
+    bpkg.global.global_exec(cfg.clone(), command, rest)?
+}
+
+// ── dispatch ────────────────────────────────────────────────────────────────
+
+pub fn run_command(cfg: bpkg.config.Config, cmd: str, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bpkg.core.AppError } {
+    if cmd == "init" {
+        return cmd_init(cfg, args, false)?
+    }
+    if cmd == "new" {
+        return cmd_init(cfg, args, true)?
+    }
+    if cmd == "add" {
+        return cmd_add(cfg, args) ?
+    }
+    if cmd == "remove" {
+        return cmd_remove(cfg, args) ?
+    }
+    if cmd == "uninstall" {
+        return cmd_uninstall(cfg, args) ?
+    }
+    if cmd == "install" {
+        return cmd_install(cfg, args) ?
+    }
+    if cmd == "update" {
+        return cmd_update(cfg, args) ?
+    }
+    if cmd == "outdated" {
+        return cmd_outdated(cfg, args) ?
+    }
+    if cmd == "list" || cmd == "ls" {
+        return cmd_list(cfg, args) ?
+    }
+    if cmd == "tree" {
+        return cmd_tree(cfg, args) ?
+    }
+    if cmd == "why" {
+        return cmd_why(cfg, args) ?
+    }
+    if cmd == "info" {
+        return cmd_info(cfg, args) ?
+    }
+    if cmd == "search" {
+        return cmd_search(cfg, args) ?
+    }
+    if cmd == "verify" {
+        return cmd_verify(cfg, args) ?
+    }
+    if cmd == "publish" {
+        return cmd_publish(cfg, args) ?
+    }
+    if cmd == "yank" {
+        return cmd_yank(cfg, args) ?
+    }
+    if cmd == "unyank" {
+        return cmd_unyank(cfg, args) ?
+    }
+    if cmd == "login" {
+        return cmd_login(cfg, args) ?
+    }
+    if cmd == "logout" {
+        return cmd_logout(cfg, args) ?
+    }
+    if cmd == "whoami" {
+        return cmd_whoami(cfg, args) ?
+    }
+    if cmd == "config" {
+        return cmd_config(cfg, args) ?
+    }
+    if cmd == "registry" {
+        return cmd_registry(cfg, args) ?
+    }
+    if cmd == "cache" {
+        return cmd_cache(cfg, args) ?
+    }
+    if cmd == "doctor" {
+        return cmd_doctor(cfg, args) ?
+    }
+    if cmd == "exec" {
+        return cmd_exec(cfg, args) ?
+    }
+    if cmd == "run" {
+        return cmd_run(cfg, args) ?
+    }
+    if cmd == "version" {
+        if cfg.json {
+            let fields: Vec<(str, str)> = [("name".clone(), "\"bpkg\"".clone()), ("version".clone(), "\"1.0.0\"".clone())]
+            emit_json(cfg, bpkg.core.json_map_raw(fields))
+        } else {
+            bpkg.core.print_line("bpkg 1.0.0")
+        }
+        return 0u8
+    }
+    if cmd == "help" {
+        if args.len() > 0u64 {
+            let h: str = bpkg.help.command_help(args[0].clone())
+            if h.len() > 0u64 {
+                bpkg.core.print_out(h)
+                return 0u8
+            }
+            fail bpkg.core.AppError { kind: "usage", message: "unknown command \"${args[0]}\" (run `bpkg help`)" }
+        }
+        bpkg.core.print_out(bpkg.help.general_help())
+        return 0u8
+    }
+    fail bpkg.core.AppError { kind: "usage", message: "unknown command \"${cmd}\" (run `bpkg help`)" }
+}

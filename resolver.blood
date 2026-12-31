@@ -1,0 +1,633 @@
+namespace bpkg.resolver
+
+pub struct Requirement {
+    pub name: str,
+    pub raw: str,
+    pub kind: str,       // "registry" | "path" | "git"
+    pub constraint: str, // registry range, path (as written), or git URL
+    pub git_ref: str,
+    pub required_by: str,
+    pub base_dir: str,
+    pub dev: bool,
+}
+
+pub struct Candidate {
+    pub name: str,
+    pub version: str,
+    pub source: str,       // "registry" | "path" | "git"
+    pub registry: str,
+    pub url: str,
+    pub git_ref: str,
+    pub commit: str,
+    pub path: str,         // absolute directory for path sources
+    pub integrity: str,    // archive integrity for registry sources
+    pub dependencies: Vec<bpkg.manifest.Dependency>,
+    pub base_dir: str,     // directory used to resolve child path deps
+    pub yanked: bool,
+    pub entry: str,
+    pub bin: Vec<bpkg.manifest.BinEntry>,
+    pub dev: bool,
+}
+
+pub struct ResolveOptions {
+    pub registry: str,
+    pub offline: bool,
+    pub home: str,
+    pub include_dev: bool,
+    pub preferred: Vec<bpkg.lockfile.LockedPackage>,
+}
+
+pub struct ResolveError {
+    pub kind: str,
+    pub message: str,
+    pub package: str,
+    pub requirements: Vec<Requirement>,
+    pub available: Vec<str>,
+    pub depth: u64,
+    pub fatal: bool,
+}
+
+fn rerr(kind: str, message: str, fatal: bool) -> ResolveError {
+    ResolveError { kind: kind.clone(), message: message.clone(), package: "", requirements: [], available: [], depth: 0u64, fatal }
+}
+
+pub fn client_options(opts: ResolveOptions, token: str) -> bpkg.registry.ClientOptions {
+    bpkg.registry.ClientOptions { registry: opts.registry.clone(), token: token.clone(), offline: opts.offline, home: opts.home.clone() }
+}
+
+/// Builds a Requirement from a manifest dependency.
+pub fn requirement_from_dep(dep: bpkg.manifest.Dependency, base_dir: str, required_by: str, dev: bool) -> Requirement fails { ResolveError } {
+    if dep.kind == "registry" {
+        let _ = bpkg.versions.parse_constraint(dep.constraint.clone()) catch {
+            e => fail rerr("manifest_error", e.message, true)
+        }
+        return Requirement { name: dep.name.clone(), raw: dep.raw.clone(), kind: "registry", constraint: dep.constraint.clone(), git_ref: "", required_by: required_by.clone(), base_dir: "", dev }
+    }
+    if dep.kind == "path" {
+        return Requirement { name: dep.name.clone(), raw: dep.raw.clone(), kind: "path", constraint: dep.constraint.clone(), git_ref: "", required_by: required_by.clone(), base_dir: base_dir.clone(), dev }
+    }
+    Requirement { name: dep.name.clone(), raw: dep.raw.clone(), kind: "git", constraint: dep.constraint.clone(), git_ref: dep.git_ref.clone(), required_by: required_by.clone(), base_dir: "", dev }
+}
+
+pub fn root_requirements(m: bpkg.manifest.Manifest, project_dir: str, include_dev: bool) -> Vec<Requirement> fails { ResolveError } {
+    let out: Vec<Requirement> = []
+    for d in m.dependencies.clone() {
+        out.push(requirement_from_dep(d, project_dir.clone(), "root", false)?)
+    }
+    if include_dev {
+        for d in m.dev_dependencies.clone() {
+            out.push(requirement_from_dep(d, project_dir.clone(), "root", true)?)
+        }
+    }
+    out
+}
+
+pub fn single_root_requirement(name: str, constraint_raw: str, registry: str) -> Requirement fails { ResolveError } {
+    let raw: str = constraint_raw.trim().clone()
+    let raw2: str = if raw.len() == 0u64 { "latest".clone() } else { raw.clone() }
+    let _ = bpkg.versions.parse_constraint(raw2.clone()) catch {
+        e => fail rerr("manifest_error", e.message, true)
+    }
+    Requirement { name: name.clone(), raw: raw2.clone(), kind: "registry", constraint: raw2, git_ref: "", required_by: "global", base_dir: "", dev: false }
+}
+
+fn path_req_abs(req: Requirement) -> str {
+    if bpkg.core.is_abs_path(req.constraint) {
+        return bpkg.core.clean_rel(req.constraint.clone())
+    }
+    bpkg.core.clean_rel(bpkg.core.path_join(req.base_dir.clone(), req.constraint.clone()))
+}
+
+fn same_path(a: str, b: str) -> bool {
+    let ca: str = bpkg.core.lower_ascii(bpkg.core.clean_rel(a))
+    let cb: str = bpkg.core.lower_ascii(bpkg.core.clean_rel(b))
+    ca == cb
+}
+
+fn req_satisfied(req: Requirement, c: Candidate, relaxed: bool) -> bool {
+    if req.name != c.name {
+        return false
+    }
+    if req.kind == "registry" {
+        if c.source == "git" {
+            return false
+        }
+        let parsed = bpkg.versions.parse_constraint(req.constraint.clone()) catch { _ => return false }
+        if relaxed {
+            return bpkg.versions.matches_relaxed(parsed, c.version)
+        }
+        return bpkg.versions.matches_strict(parsed, c.version)
+    }
+    if req.kind == "path" {
+        if c.source != "path" {
+            return false
+        }
+        return same_path(c.path.clone(), path_req_abs(req))
+    }
+    if req.kind == "git" {
+        if c.source != "git" || c.url != req.constraint {
+            return false
+        }
+        if req.git_ref.len() == 0u64 {
+            return true
+        }
+        return c.git_ref == req.git_ref || c.commit == req.git_ref
+    }
+    false
+}
+
+fn preferred_match(p: bpkg.lockfile.LockedPackage, c: Candidate) -> bool {
+    if p.name != c.name {
+        return false
+    }
+    if c.source == "registry" {
+        return p.source == "registry" && p.version == c.version
+    }
+    if c.source == "path" {
+        return p.source == "path" && (same_path(p.path.clone(), c.path.clone()) || p.version == c.version)
+    }
+    if c.source == "git" {
+        return p.source == "git" && p.commit == c.commit
+    }
+    false
+}
+
+fn is_preferred(preferred: Vec<bpkg.lockfile.LockedPackage>, c: Candidate) -> bool {
+    for p in preferred {
+        if preferred_match(p.clone(), c.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+fn sort_candidates(mut cands: Vec<Candidate>, preferred: Vec<bpkg.lockfile.LockedPackage>) {
+    let n: u64 = cands.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: Candidate = cands[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let prev: Candidate = cands[j.to_u64()].clone()
+            let cur_pref: bool = is_preferred(preferred.clone(), cur.clone())
+            let prev_pref: bool = is_preferred(preferred.clone(), prev.clone())
+            let before: bool = false
+            if cur_pref != prev_pref {
+                before = cur_pref
+            } else if cur.yanked != prev.yanked {
+                before = !cur.yanked
+            } else {
+                before = bpkg.versions.compare(cur.version.clone(), prev.version.clone()) > 0i64
+            }
+            if !before {
+                break
+            }
+            cands[j.to_u64() + 1u64] = prev
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        cands[at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+fn candidate_matches_all(c: Candidate, reqs: Vec<Requirement>, relaxed: bool) -> bool {
+    for r in reqs {
+        if !req_satisfied(r, c.clone(), relaxed) {
+            return false
+        }
+    }
+    true
+}
+
+fn conflict_for(name: str, rlist: Vec<Requirement>, available: Vec<str>, depth: u64, note: str) -> ResolveError {
+    let msg: str = if note.len() > 0u64 { note } else { "no version of ${name} satisfies all requirements".clone() }
+    ResolveError { kind: "conflict", message: msg, package: name.clone(), requirements: rlist.clone(), available: available.clone(), depth, fatal: false }
+}
+
+fn build_git_candidate(name: str, url: str, ref_raw: str, commit_override: str, opts: ResolveOptions) -> Candidate needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { ResolveError } {
+    let commit: str = if commit_override.len() > 0u64 {
+        commit_override.clone()
+    } else {
+        bpkg.git.resolve_commit(opts.home.clone(), url.clone(), ref_raw.clone(), opts.offline) catch {
+            e => fail rerr(e.kind, e.message, true)
+        }
+    }
+    let dir: str = bpkg.git.ensure_checkout(opts.home.clone(), url.clone(), commit.clone(), opts.offline) catch {
+        e => fail rerr(e.kind, e.message, true)
+    }
+    let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(dir.clone()) catch {
+        e => fail rerr(e.kind, "git dependency ${name} at ${url}: ${e.message}", true)
+    }
+    if spec.name != name {
+        fail rerr("manifest_error", "git dependency at ${url} is named \"${spec.name}\", expected \"${name}\"", true)
+    }
+    let ver: str = if spec.version.len() > 0u64 { spec.version.clone() } else { "0.0.0".clone() }
+    let ref_label: str = if ref_raw.len() > 0u64 { ref_raw.clone() } else { "HEAD".clone() }
+    Candidate {
+        name: name.clone(),
+        version: ver,
+        source: "git",
+        registry: "",
+        url: url.clone(),
+        git_ref: ref_label,
+        commit: commit.clone(),
+        path: dir.clone(),
+        integrity: "",
+        dependencies: spec.dependencies.clone(),
+        base_dir: dir.clone(),
+        yanked: false,
+        entry: spec.entry.clone(),
+        bin: spec.bin.clone(),
+        dev: false,
+    }
+}
+
+fn candidates_for(name: str, rlist: Vec<Requirement>, opts: ResolveOptions) -> Vec<Candidate> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { ResolveError } {
+    let has_path: bool = false
+    let has_git: bool = false
+    let has_registry: bool = false
+    for r in rlist.clone() {
+        if r.kind == "path" {
+            has_path = true
+        } else if r.kind == "git" {
+            has_git = true
+        } else {
+            has_registry = true
+        }
+    }
+    let raw_cands: Vec<Candidate> = []
+    if has_path {
+        let seen_paths: Vec<str> = []
+        for r in rlist.clone() {
+            if r.kind != "path" {
+                continue
+            }
+            let abs: str = path_req_abs(r.clone())
+            let dup: bool = false
+            for s in seen_paths.clone() {
+                if same_path(s.clone(), abs.clone()) {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            seen_paths.push(abs.clone())
+            let spec: bpkg.manifest.PackageSpec = bpkg.manifest.load_package_spec(abs.clone()) catch {
+                e => fail rerr(e.kind, "path dependency ${name} at ${abs}: ${e.message}", true)
+            }
+            if spec.name != name {
+                fail rerr("manifest_error", "path dependency at ${abs} is named \"${spec.name}\", expected \"${name}\"", true)
+            }
+            let ver: str = if spec.version.len() > 0u64 { spec.version.clone() } else { "0.0.0".clone() }
+            raw_cands.push(Candidate {
+                name: name.clone(),
+                version: ver,
+                source: "path",
+                registry: "",
+                url: "",
+                git_ref: "",
+                commit: "",
+                path: abs.clone(),
+                integrity: "",
+                dependencies: spec.dependencies.clone(),
+                base_dir: abs.clone(),
+                yanked: false,
+                entry: spec.entry.clone(),
+                bin: spec.bin.clone(),
+                dev: false,
+            })
+        }
+    }
+    if has_git {
+        let seen_git: Vec<str> = []
+        for r in rlist.clone() {
+            if r.kind != "git" {
+                continue
+            }
+            let key: str = "${r.constraint}\n${r.git_ref}"
+            if seen_git.contains(key.clone()) {
+                continue
+            }
+            seen_git.push(key.clone())
+            let cand: Candidate = build_git_candidate(name.clone(), r.constraint.clone(), r.git_ref.clone(), "", opts.clone())?
+            raw_cands.push(cand)
+        }
+        for p in opts.preferred.clone() {
+            if p.source != "git" || p.name != name {
+                continue
+            }
+            let matches_req: bool = false
+            for r in rlist.clone() {
+                if r.kind == "git" && r.constraint == p.url {
+                    matches_req = true
+                }
+            }
+            if !matches_req {
+                continue
+            }
+            let exists: bool = false
+            for c in raw_cands.clone() {
+                if c.source == "git" && c.commit == p.commit {
+                    exists = true
+                }
+            }
+            if exists {
+                continue
+            }
+            let attempt: Result<Candidate, ResolveError> = try build_git_candidate(name.clone(), p.url.clone(), p.git_ref.clone(), p.commit.clone(), opts.clone())
+            match attempt {
+                .Ok(c) => raw_cands.push(c),
+                .Err(_) => {}
+            }
+        }
+    }
+    if has_registry {
+        // Registry candidates.
+        let copts: bpkg.registry.ClientOptions = client_options(opts.clone(), "")
+        let info: bpkg.registry.PackageInfo = bpkg.registry.get_package_info(copts, name.clone()) catch {
+            e => fail rerr(e.kind, e.message, true)
+        }
+        for meta in info.versions.clone() {
+            raw_cands.push(Candidate {
+                name: name.clone(),
+                version: meta.version.clone(),
+                source: "registry",
+                registry: opts.registry.clone(),
+                url: "",
+                git_ref: "",
+                commit: "",
+                path: "",
+                integrity: meta.integrity.clone(),
+                dependencies: meta.dependencies.clone(),
+                base_dir: "",
+                yanked: meta.yanked,
+                entry: meta.entry.clone(),
+                bin: meta.bin.clone(),
+                dev: false,
+            })
+        }
+    }
+    // Filter: strict match first; for yanked registry candidates, only keep when preferred by the lockfile.
+    let strict: Vec<Candidate> = []
+    for c in raw_cands.clone() {
+        if c.source == "registry" && c.yanked && !is_preferred(opts.preferred.clone(), c.clone()) {
+            continue
+        }
+        if candidate_matches_all(c.clone(), rlist.clone(), false) {
+            strict.push(c.clone())
+        }
+    }
+    if strict.len() > 0u64 {
+        sort_candidates(mut strict, opts.preferred.clone())
+        return strict
+    }
+    // Relaxed pass: lets latest/* fall back to prereleases when no stable matches.
+    let relaxed: Vec<Candidate> = []
+    for c in raw_cands.clone() {
+        if c.source == "registry" && c.yanked && !is_preferred(opts.preferred.clone(), c.clone()) {
+            continue
+        }
+        if candidate_matches_all(c.clone(), rlist.clone(), true) {
+            relaxed.push(c.clone())
+        }
+    }
+    if relaxed.len() > 0u64 {
+        sort_candidates(mut relaxed, opts.preferred.clone())
+        return relaxed
+    }
+    let available: Vec<str> = []
+    for c in raw_cands.clone() {
+        if c.source == "registry" {
+            available.push(c.version.clone())
+        }
+    }
+    bpkg.versions.sort_versions(mut available)
+    let note: str = if raw_cands.len() == 0u64 {
+        "no versions of ${name} are available".clone()
+    } else if has_registry {
+        "no version of ${name} satisfies all requirements (available: ${std.text.join(available.clone(), ", ")})".clone()
+    } else if has_git && has_path {
+        "local path or git dependency ${name} does not satisfy all requirements".clone()
+    } else if has_git {
+        "git dependency ${name} does not satisfy all requirements".clone()
+    } else {
+        "local path dependency ${name} does not satisfy all requirements".clone()
+    }
+    fail conflict_for(name.clone(), rlist.clone(), available, 0u64, note)
+}
+
+fn reqs_for_name(reqs: Vec<Requirement>, name: str) -> Vec<Requirement> {
+    let out: Vec<Requirement> = []
+    for r in reqs {
+        if r.name == name {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+fn assigned_candidate(assigned: Vec<Candidate>, name: str) -> Option<Candidate> {
+    for c in assigned {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+fn solve(assigned: Vec<Candidate>, reqs: Vec<Requirement>, opts: ResolveOptions, depth: u64) -> Result<Vec<Candidate>, ResolveError> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if depth > 128u64 {
+        return .Err(rerr("conflict", "dependency resolution exceeded maximum depth (possible dependency cycle explosion)", false))
+    }
+    // 1. Every assigned candidate must satisfy every requirement on its name.
+    for r in reqs.clone() {
+        if assigned_candidate(assigned.clone(), r.name.clone()) is .Some(c) {
+            if !req_satisfied(r.clone(), c.clone(), true) {
+                let rl: Vec<Requirement> = reqs_for_name(reqs.clone(), r.name.clone())
+                return .Err(ResolveError {
+                    kind: "conflict",
+                    message: "version ${c.version} of ${r.name} does not satisfy ${r.raw} (required by ${r.required_by})",
+                    package: r.name.clone(),
+                    requirements: rl,
+                    available: [c.version.clone()],
+                    depth,
+                    fatal: false,
+                })
+            }
+        }
+    }
+    // 2. Pick the first required package that has no assignment yet.
+    let pending: str = ""
+    for r in reqs.clone() {
+        if assigned_candidate(assigned.clone(), r.name.clone()) is .None {
+            pending = r.name.clone()
+            break
+        }
+    }
+    if pending.len() == 0u64 {
+        return .Ok(assigned.clone())
+    }
+    let rlist: Vec<Requirement> = reqs_for_name(reqs.clone(), pending.clone())
+    let cands: Vec<Candidate> = candidates_for(pending.clone(), rlist.clone(), opts.clone()) catch {
+        e => return .Err(e)
+    }
+    if cands.len() == 0u64 {
+        return .Err(conflict_for(pending.clone(), rlist.clone(), [], depth, "no candidates for ${pending}"))
+    }
+    let best_err: Option<ResolveError> = .None
+    for cand in cands {
+        let new_assigned: Vec<Candidate> = assigned.clone()
+        new_assigned.push(cand.clone())
+        let new_reqs: Vec<Requirement> = reqs.clone()
+        let child_fail: Option<ResolveError> = .None
+        for dep in cand.dependencies.clone() {
+            let req: Requirement = requirement_from_dep(dep, cand.base_dir.clone(), "${cand.name} ${cand.version}", false) catch {
+                e => {
+                    child_fail = .Some(e)
+                    break
+                }
+            }
+            if req.kind == "path" && cand.source != "path" {
+                child_fail = .Some(rerr("manifest_error", "package ${cand.name}@${cand.version} declares a path dependency, which is not portable", true))
+                break
+            }
+            new_reqs.push(req)
+        }
+        if child_fail is .Some(ce) {
+            if ce.fatal {
+                return .Err(ce)
+            }
+            match best_err {
+                .None => best_err = .Some(ce),
+                .Some(prev) => {
+                    if ce.depth >= prev.depth {
+                        best_err = .Some(ce)
+                    }
+                }
+            }
+            continue
+        }
+        let res: Result<Vec<Candidate>, ResolveError> = solve(new_assigned, new_reqs, opts.clone(), depth + 1u64)
+        match res {
+            .Ok(solution) => return .Ok(solution.clone()),
+            .Err(e) => {
+                let ee: ResolveError = e.clone()
+                if ee.fatal {
+                    return .Err(ee.clone())
+                }
+                match best_err {
+                    .None => best_err = .Some(ee.clone()),
+                    .Some(prev) => {
+                        if ee.depth >= prev.depth {
+                            best_err = .Some(ee.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match best_err {
+        .Some(e) => .Err(e),
+        .None => .Err(conflict_for(pending.clone(), rlist.clone(), [], depth, "no candidate for ${pending} led to a valid resolution")),
+    }
+}
+
+fn format_conflict(e: ResolveError, root_label: str) -> str {
+    let out: str = "could not resolve dependencies for ${root_label}:\n"
+    if e.requirements.len() == 0u64 {
+        out.push("  ${e.message}\n")
+        return out
+    }
+    for r in e.requirements {
+        out.push("  ${e.package} ${r.raw} is required by ${r.required_by}\n")
+    }
+    if e.available.len() > 0u64 {
+        out.push("  available versions of ${e.package}: ${std.text.join(e.available.clone(), ", ")}\n")
+    }
+    if e.message.len() > 0u64 {
+        out.push("  ${e.message}\n")
+    }
+    out
+}
+
+fn compute_dev_flags(assigned: Vec<Candidate>, root_reqs: Vec<Requirement>) -> Vec<Candidate> {
+    // Production-reachable set starts at non-dev root requirements.
+    let prod_names: Vec<str> = []
+    let queue: Vec<str> = []
+    for r in root_reqs.clone() {
+        if !r.dev && !queue.contains(r.name.clone()) {
+            queue.push(r.name.clone())
+            prod_names.push(r.name.clone())
+        }
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let name: str = queue[qi].clone()
+        qi += 1u64
+        if assigned_candidate(assigned.clone(), name.clone()) is .Some(c) {
+            for d in c.dependencies {
+                if !prod_names.contains(d.name.clone()) {
+                    prod_names.push(d.name.clone())
+                    queue.push(d.name.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<Candidate> = []
+    for c in assigned {
+        let cc: Candidate = c.clone()
+        cc.dev = !prod_names.contains(c.name.clone())
+        out.push(cc)
+    }
+    out
+}
+
+/// Resolves all dependencies. Returns candidates sorted by package name with
+/// `dev` computed from production reachability.
+pub fn resolve(reqs: Vec<Requirement>, opts: ResolveOptions, root_label: str) -> Vec<Candidate> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let assigned: Vec<Candidate> = []
+    let solution: Vec<Candidate> = match solve(assigned, reqs.clone(), opts.clone(), 0u64) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind == "conflict" {
+                fail bpkg.core.AppError { kind: "version_conflict", message: format_conflict(e, root_label.clone()) }
+            }
+            fail bpkg.core.AppError { kind: e.kind, message: e.message }
+        }
+    }
+    let marked: Vec<Candidate> = compute_dev_flags(solution, reqs)
+    // Sort by name.
+    let n: u64 = marked.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: Candidate = marked[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && marked[j.to_u64()].name > cur.name {
+            marked[j.to_u64() + 1u64] = marked[j.to_u64()].clone()
+            j -= 1i64
+        }
+        let at: i64 = j + 1i64
+        marked[at.to_u64()] = cur
+        i += 1u64
+    }
+    marked
+}
+
+pub fn candidate_names(cands: Vec<Candidate>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cands {
+        out.push(c.name.clone())
+    }
+    out
+}
+
+pub fn find_candidate(cands: Vec<Candidate>, name: str) -> Option<Candidate> {
+    for c in cands {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}

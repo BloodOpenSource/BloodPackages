@@ -1,0 +1,893 @@
+namespace bpkg.core
+
+/// A stable, user-facing error carried through every BloodPackages layer.
+pub struct AppError {
+    pub kind: str,
+    pub message: str,
+}
+
+pub fn app_error(kind: str, message: str) -> AppError {
+    AppError { kind: kind.clone(), message: message.clone() }
+}
+
+// ── strings ─────────────────────────────────────────────────────────────────
+
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    if sep.len() == 0u64 {
+        return .None
+    }
+    let at = s.find(sep) catch { _ => return .None }
+    let left: str = s[0..at].clone()
+    let right: str = s[at + sep.len()..s.len()].clone()
+    .Some((left, right))
+}
+
+fn starts_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if s.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn split_last(s: str, sep: str) -> Option<(str, str)> {
+    if sep.len() == 0u64 || s.len() < sep.len() {
+        return .None
+    }
+    let i: u64 = s.len() - sep.len()
+    loop {
+        if starts_at(s, i, sep) {
+            let left: str = s[0..i].clone()
+            let right: str = s[i + sep.len()..s.len()].clone()
+            return .Some((left, right))
+        }
+        if i == 0u64 {
+            break
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+pub fn trim_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) {
+        s[prefix.len()..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn trim_suffix(s: str, suffix: str) -> str {
+    if suffix.len() <= s.len() && s.ends_with(suffix) {
+        s[0..s.len() - suffix.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_space_byte(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && !is_space_byte(s.byte(i)) {
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ident_byte(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == '_'
+}
+
+pub fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_digit_byte(s.byte(i)) {
+            return .None
+        }
+        i += 1u64
+    }
+    let v: u64 = std.num.parse_u64(s) catch { _ => return .None }
+    .Some(v)
+}
+
+pub fn u64_str(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+pub fn i64_str(n: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+pub fn lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn repeat_str(s: str, n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(s)
+        i += 1u64
+    }
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    "${s}${repeat_str(" ", width - s.len())}"
+}
+
+// ── names ───────────────────────────────────────────────────────────────────
+
+fn is_windows_reserved(seg: str) -> bool {
+    let base: str = seg.clone()
+    if split_once(seg, ".") is .Some(pair) {
+        base = pair.0
+    }
+    let u: str = lower_ascii(base)
+    u == "con" || u == "prn" || u == "aux" || u == "nul" || u == "com1" || u == "com2" || u == "com3" || u == "com4" || u == "com5" || u == "com6" || u == "com7" || u == "com8" || u == "com9" || u == "lpt1" || u == "lpt2" || u == "lpt3" || u == "lpt4" || u == "lpt5" || u == "lpt6" || u == "lpt7" || u == "lpt8" || u == "lpt9"
+}
+
+pub fn is_valid_registry_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 {
+        return false
+    }
+    let c0: u8 = name.byte(0u64)
+    if !(c0 >= 'a' && c0 <= 'z') {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || is_digit_byte(c) || c == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !is_windows_reserved(name)
+}
+
+pub fn is_valid_package_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 {
+        return false
+    }
+    let c0: u8 = name.byte(0u64)
+    if !(is_alpha_byte(c0) || c0 == '_') {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = is_alpha_byte(c) || is_digit_byte(c) || c == '_' || c == '-' || c == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    for seg in name.split(".") {
+        if seg.len() == 0u64 {
+            return false
+        }
+        let s0: u8 = seg.byte(0u64)
+        if !(is_alpha_byte(s0) || s0 == '_') {
+            return false
+        }
+        if is_windows_reserved(seg) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_bin_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        return false
+    }
+    let c0: u8 = name.byte(0u64)
+    if !(is_alpha_byte(c0) || c0 == '_') {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = is_alpha_byte(c) || is_digit_byte(c) || c == '_' || c == '-' || c == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !is_windows_reserved(name)
+}
+
+pub fn is_valid_entry(entry: str) -> bool {
+    if entry.len() == 0u64 || entry.len() > 256u64 {
+        return false
+    }
+    let c0: u8 = entry.byte(0u64)
+    if c0 == '-' || c0 == '/' || c0 == '\\' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < entry.len() {
+        let c: u8 = entry.byte(i)
+        let ok: bool = is_alpha_byte(c) || is_digit_byte(c) || c == '_' || c == '.' || c == '/' || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    for seg in entry.split("/") {
+        if seg == ".." || seg == "" {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_reserved_command(cmd: str) -> bool {
+    let c: str = lower_ascii(cmd)
+    c == "bpkg" || c == "bloodpkg" || c == "blood" || c == "bdev"
+}
+
+// ── paths ───────────────────────────────────────────────────────────────────
+
+pub fn slash(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+pub fn strip_exe(name: str) -> str {
+    let lower: str = lower_ascii(name)
+    if lower.ends_with(".exe") {
+        name[0..name.len() - 4u64].clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub fn is_abs_path(p: str) -> bool {
+    let s: str = slash(p)
+    if s.starts_with("/") {
+        return true
+    }
+    if s.len() >= 3u64 && s.byte(1u64) == ':' && s.byte(2u64) == '/' {
+        return true
+    }
+    false
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    let bb: str = slash(b)
+    if is_abs_path(bb) {
+        return bb
+    }
+    let aa: str = slash(a)
+    if aa.len() == 0u64 {
+        return bb
+    }
+    if aa.ends_with("/") {
+        return "${aa}${bb}"
+    }
+    "${aa}/${bb}"
+}
+
+pub fn path_basename(p: str) -> str {
+    let s: str = slash(p)
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let trimmed: str = s[0..end].clone()
+    if split_last(trimmed, "/") is .Some(pair) {
+        return pair.1
+    }
+    trimmed
+}
+
+pub fn path_dirname(p: str) -> Option<str> {
+    let s: str = slash(p)
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let trimmed: str = s[0..end].clone()
+    if split_last(trimmed, "/") is .Some(pair) {
+        if pair.0.len() == 0u64 {
+            return .Some("/")
+        }
+        if pair.0.len() == 2u64 && pair.0.byte(1u64) == ':' {
+            return .Some("${pair.0}/")
+        }
+        return .Some(pair.0)
+    }
+    .None
+}
+
+/// Cleans a relative slash-separated path, resolving "." and ".." segments.
+pub fn clean_rel(p: str) -> str {
+    let s: str = slash(p)
+    let leading: bool = s.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in s.split("/") {
+        if seg == "" || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                let _ = parts.pop() catch { _ => "" }
+            } else if !leading {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let joined: str = std.text.join(parts, "/")
+    if leading {
+        "/${joined}"
+    } else if joined.len() == 0u64 {
+        ".".clone()
+    } else {
+        joined
+    }
+}
+
+pub fn path_rel(base: str, target: str) -> str {
+    let b: str = clean_rel(base)
+    let t: str = clean_rel(target)
+    let bsegs: Vec<str> = if b == "." { [] } else { b.split("/") }
+    let tsegs: Vec<str> = if t == "." { [] } else { t.split("/") }
+    let same: u64 = 0u64
+    while same < bsegs.len() && same < tsegs.len() && bsegs[same] == tsegs[same] {
+        same += 1u64
+    }
+    let out: Vec<str> = []
+    let i: u64 = same
+    while i < bsegs.len() {
+        out.push("..".clone())
+        i += 1u64
+    }
+    let j: u64 = same
+    while j < tsegs.len() {
+        out.push(tsegs[j].clone())
+        j += 1u64
+    }
+    if out.len() == 0u64 {
+        return ".".clone()
+    }
+    std.text.join(out, "/")
+}
+
+// ── environment, time, randomness ───────────────────────────────────────────
+
+pub fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+pub fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    let v: str = std.sys.Env.var(name) ?? ""
+    let l: str = lower_ascii(v.trim())
+    l == "1" || l == "true" || l == "yes" || l == "on"
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { AppError } {
+    if std.sys.Env.var("BPKG_HOME") is .Some(h) {
+        if h.trim().len() > 0u64 {
+            return slash(h.trim())
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(h) {
+        if h.trim().len() > 0u64 {
+            return path_join(slash(h.trim()), ".bloodpkg")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.trim().len() > 0u64 {
+            return path_join(slash(h.trim()), ".bloodpkg")
+        }
+    }
+    fail AppError { kind: "env_error", message: "cannot determine home directory (set BPKG_HOME)" }
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    std.sys.Random.bytes(n) catch { _ => Vec.new<u8>() }
+}
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } {
+    let b: Vec<u8> = random_bytes(n)
+    if b.len() == 0u64 {
+        return "0000000000000000"
+    }
+    std.enc.hex_str(b)
+}
+
+// ── filesystem ──────────────────────────────────────────────────────────────
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+pub fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    match st.kind {
+        .Dir => true,
+        _ => false,
+    }
+}
+
+pub fn fs_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    std.sys.Fs.read(path.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot read ${path}" } }
+}
+
+pub fn fs_read_text(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    std.sys.Fs.read_text(path.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot read ${path}" } }
+}
+
+pub fn fs_write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { AppError } {
+    if path_dirname(path) is .Some(dir) {
+        if dir.len() > 0u64 && dir != "." && dir != "/" {
+            std.sys.Fs.make_dir_all(dir) catch { _ => fail AppError { kind: "io_error", message: "cannot create directory ${dir}" } }
+        }
+    }
+    std.sys.Fs.write(path.clone(), data) catch { _ => fail AppError { kind: "io_error", message: "cannot write ${path}" } }
+}
+
+pub fn fs_write_text(path: str, text: str) needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = std.bytes.of_str(text)
+    fs_write_bytes(path, data)?
+}
+
+pub fn fs_make_dir_all(path: str) needs { std.sys.Fs } fails { AppError } {
+    if path.len() == 0u64 {
+        return
+    }
+    std.sys.Fs.make_dir_all(path.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot create directory ${path}" } }
+}
+
+pub fn fs_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { AppError } {
+    std.sys.Fs.list(dir.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot list ${dir}" } }
+}
+
+pub fn fs_remove_file(path: str) needs { std.sys.Fs } fails { AppError } {
+    if !fs_exists(path) {
+        return
+    }
+    std.sys.Fs.remove(path.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot remove ${path}" } }
+}
+
+pub fn fs_remove_tree(path: str) needs { std.sys.Fs } fails { AppError } {
+    if !fs_exists(path) {
+        return
+    }
+    std.sys.Fs.remove_tree(path.clone()) catch {
+        _ => {
+            std.sys.Fs.remove(path.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot remove ${path}" } }
+        }
+    }
+}
+
+pub fn fs_rename(from: str, to: str) needs { std.sys.Fs } fails { AppError } {
+    std.sys.Fs.rename(from.clone(), to.clone()) catch { _ => fail AppError { kind: "io_error", message: "cannot rename ${from} to ${to}" } }
+}
+
+pub fn fs_write_atomic(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let dir: str = path_dirname(path) ?? "."
+    if dir.len() > 0u64 && dir != "." && dir != "/" {
+        fs_make_dir_all(dir)?
+    }
+    let tmp: str = "${path}.tmp-${random_hex(6)}"
+    fs_write_text(tmp, text)?
+    std.sys.Fs.rename(tmp.clone(), path.clone()) catch {
+        _ => {
+            std.sys.Fs.remove(path.clone()) catch { _ => () }
+            std.sys.Fs.rename(tmp.clone(), path.clone()) catch {
+                _ => {
+                    std.sys.Fs.remove(tmp.clone()) catch { _ => () }
+                    fail AppError { kind: "io_error", message: "cannot replace ${path}" }
+                }
+            }
+        }
+    }
+}
+
+pub fn fs_write_bytes_atomic(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let dir: str = path_dirname(path) ?? "."
+    if dir.len() > 0u64 && dir != "." && dir != "/" {
+        fs_make_dir_all(dir)?
+    }
+    let tmp: str = "${path}.tmp-${random_hex(6)}"
+    fs_write_bytes(tmp, data)?
+    std.sys.Fs.rename(tmp.clone(), path.clone()) catch {
+        _ => {
+            std.sys.Fs.remove(path.clone()) catch { _ => () }
+            std.sys.Fs.rename(tmp.clone(), path.clone()) catch {
+                _ => {
+                    std.sys.Fs.remove(tmp.clone()) catch { _ => () }
+                    fail AppError { kind: "io_error", message: "cannot replace ${path}" }
+                }
+            }
+        }
+    }
+}
+
+pub fn fs_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read_bytes(src)?
+    fs_write_bytes(dst, data)?
+}
+
+pub fn skip_copy_dir(name: str) -> bool {
+    name == ".git" || name == ".hg" || name == ".svn" || name == ".blood" || name == ".bloodpkg" || name == "node_modules"
+}
+
+pub fn skip_copy_file(name: str) -> bool {
+    if name == "bloodpkg.lock" {
+        return true
+    }
+    let l: str = lower_ascii(name)
+    l.ends_with(".exe") || l.ends_with(".dll") || l.ends_with(".pdb") || l.ends_with(".lib") || l.ends_with(".exp") || l.ends_with(".o") || l.ends_with(".obj") || l.ends_with(".a") || l.ends_with(".so") || l.ends_with(".dylib")
+}
+
+/// Copies a package directory, skipping VCS data, caches, vendor state and
+/// build artifacts. Symlinks and other special files are skipped.
+pub fn fs_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { AppError } {
+    fs_make_dir_all(dst)?
+    let entries = fs_list(src)?
+    for e in entries {
+        let from: str = path_join(src, e.name)
+        let to: str = path_join(dst, e.name)
+        match e.kind {
+            .Dir => {
+                if !skip_copy_dir(e.name) {
+                    fs_copy_tree(from, to)?
+                }
+            }
+            .File => {
+                if !skip_copy_file(e.name) {
+                    fs_copy_file(from, to)?
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ── hashing ─────────────────────────────────────────────────────────────────
+
+pub fn hash_bytes(data: [u8]) -> str {
+    "blake3-${std.enc.hex_32(std.hash.blake3(data))}"
+}
+
+pub fn hash_text(text: str) -> str {
+    hash_bytes(std.bytes.of_str(text))
+}
+
+pub fn is_valid_integrity(value: str) -> bool {
+    if !value.starts_with("blake3-") {
+        return false
+    }
+    let hex: str = value[7u64..value.len()].clone()
+    if hex.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let c: u8 = hex.byte(i)
+        let ok: bool = is_digit_byte(c) || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn collect_hash_files(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { AppError } {
+    let entries = fs_list(dir)?
+    for e in entries {
+        let rel: str = if prefix.len() == 0u64 { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if !skip_copy_dir(e.name) {
+                    collect_hash_files(path_join(dir, e.name), rel, mut out)?
+                }
+            }
+            .File => {
+                if !skip_copy_file(e.name) {
+                    out.push(rel)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Deterministic BLAKE3 content hash over all package files under root.
+pub fn hash_dir(root: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let files: Vec<str> = []
+    collect_hash_files(root, "", mut files)?
+    files.sort()
+    let h = std.hash.Blake3.new()
+    for rel in files {
+        let data: Vec<u8> = fs_read_bytes(path_join(root, rel))?
+        let header: str = ""
+        header.push(rel)
+        header.push("\n")
+        std.text.push_u64(mut header, data.len())
+        header.push("\n")
+        std.hash.Blake3.update(mut h, std.bytes.of_str(header))
+        std.hash.Blake3.update(mut h, data)
+    }
+    "blake3-${std.enc.hex_32(std.hash.Blake3.finish(h))}"
+}
+
+// ── JSON strings and dynamic values ─────────────────────────────────────────
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15u64))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn json_quote(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+pub fn json_str_list(items: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(json_quote(items[i]))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn sort_pairs(mut pairs: Vec<(str, str)>) {
+    let n: u64 = pairs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: (str, str) = (pairs[i].0.clone(), pairs[i].1.clone())
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && pairs[j.to_u64()].0 > cur.0 {
+            pairs[j.to_u64() + 1u64] = (pairs[j.to_u64()].0.clone(), pairs[j.to_u64()].1.clone())
+            j -= 1i64
+        }
+        let insert_at: i64 = j + 1i64
+        pairs[insert_at.to_u64()] = cur
+        i += 1u64
+    }
+}
+
+pub fn json_str_map(pairs: Vec<(str, str)>) -> str {
+    let sorted: Vec<(str, str)> = pairs.clone()
+    sort_pairs(mut sorted)
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(json_quote(sorted[i].0))
+        out.push(": ")
+        out.push(json_quote(sorted[i].1))
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_json(text: str) -> std.json.Value fails { AppError } {
+    std.json.Value.parse(text) catch { _ => fail AppError { kind: "json_error", message: "invalid JSON document" } }
+}
+
+pub fn jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) {
+        .Some(x.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn jstr(v: std.json.Value, key: str) -> str {
+    match jfield(v, key) {
+        .Some(x) => std.json.Value.as_str(x) ?? "",
+        .None => "",
+    }
+}
+
+pub fn jstr_opt(v: std.json.Value, key: str) -> Option<str> {
+    match jfield(v, key) {
+        .Some(x) => std.json.Value.as_str(x),
+        .None => .None,
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> bool {
+    match jfield(v, key) {
+        .Some(x) => std.json.Value.as_bool(x) ?? false,
+        .None => false,
+    }
+}
+
+pub fn ju64(v: std.json.Value, key: str) -> u64 {
+    match jfield(v, key) {
+        .Some(x) => std.json.Value.as_u64(x) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+pub fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match jfield(v, key) {
+        .Some(f) => {
+            let n: u64 = f.len()
+            let i: u64 = 0u64
+            while i < n {
+                if f.at_view(i) is .Some(item) {
+                    out.push(item.to_owned())
+                }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn jobject_entries(v: std.json.Value, key: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match jfield(v, key) {
+        .Some(f) => {
+            match f {
+                .Object { keys, values } => {
+                    let i: u64 = 0u64
+                    while i < keys.len() {
+                        out.push((keys[i].clone(), values[i].clone()))
+                        i += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn jstr_map(v: std.json.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, val) in move jobject_entries(v, key) {
+        out.push((k, std.json.Value.as_str(val) ?? ""))
+    }
+    out
+}
+
+pub fn jstr_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in move jlist(v, key) {
+        out.push(std.json.Value.as_str(item) ?? "")
+    }
+    out
+}
+
+pub fn json_array_raw(items: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn json_map_raw(entries: Vec<(str, str)>) -> str {
+    let sorted: Vec<(str, str)> = entries.clone()
+    sort_pairs(mut sorted)
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(json_quote(sorted[i].0))
+        out.push(": ")
+        out.push(sorted[i].1.clone())
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+// ── output ──────────────────────────────────────────────────────────────────
+
+pub fn print_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => () }
+}
+
+pub fn print_line(s: str) needs { std.sys.Stdio } {
+    print_out("${s}\n")
+}
+
+pub fn print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}

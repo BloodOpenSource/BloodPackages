@@ -1,0 +1,342 @@
+namespace bpkg.git
+
+fn test_cfg_git(home: str, offline: bool) -> bpkg.config.Config {
+    bpkg.config.Config {
+        home: home.clone(),
+        registry: "http://registry.test".clone(),
+        token: "".clone(),
+        token_explicit: false,
+        offline,
+        json: false,
+        no_color: false,
+    }
+}
+
+fn file_url_for(abs: str) -> str {
+    let clean: str = bpkg.core.clean_rel(abs.clone())
+    if std.os.windows() {
+        return "file:///${clean}"
+    }
+    "file://${clean}"
+}
+
+fn run_git_ok(args: Vec<str>, cwd: str) needs { std.sys.Process } fails { bpkg.core.AppError } {
+    let cmd = std.sys.command("git")
+    for a in args.clone() {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => fail bpkg.core.app_error("test", "git could not be started")
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        fail bpkg.core.app_error("test", "git command failed: ${out.stderr}")
+    }
+}
+
+fn init_git_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    run_git_ok(["init".clone(), "--initial-branch=main".clone(), ".".clone()], dir.clone())?
+    run_git_ok(["config".clone(), "user.email".clone(), "test@example.com".clone()], dir.clone())?
+    run_git_ok(["config".clone(), "user.name".clone(), "BPKG Test".clone()], dir.clone())?
+    run_git_ok(["config".clone(), "core.autocrlf".clone(), "false".clone()], dir.clone())?
+}
+
+fn commit_git_all(dir: str, msg: str) needs { std.sys.Process } fails { bpkg.core.AppError } {
+    run_git_ok(["add".clone(), "-A".clone()], dir.clone())?
+    run_git_ok(["commit".clone(), "-m".clone(), msg.clone()], dir.clone())?
+}
+
+fn write_git_pkg(dir: str, name: str, version: str, deps: Vec<(str, str)>, source: str) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "package.blood"), "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n}\n")?
+    let m = bpkg.manifest.default_manifest()
+    for (n, raw) in deps {
+        m.dependencies.push(bpkg.manifest.make_dependency(n.clone(), raw.clone())?)
+    }
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "lib.blood"), source)?
+}
+
+
+fn write_git_bin_pkg(dir: str, name: str, version: str, deps: Vec<(str, str)>, source: str) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "package.blood"), "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n    entry: \"${name}.main\"\n}\n")?
+    let m = bpkg.manifest.default_manifest()
+    for (n, raw) in deps {
+        m.dependencies.push(bpkg.manifest.make_dependency(n.clone(), raw.clone())?)
+    }
+    m.bin.push(bpkg.manifest.BinEntry { command: name.clone(), entry: "${name}.main" })
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "main.blood"), source)?
+}
+
+fn git_req(name: str, url: str, ref: str) -> bpkg.resolver.Requirement {
+    let raw: str = if ref.len() > 0u64 { "git:${url}#${ref}" } else { "git:${url}" }
+    bpkg.resolver.Requirement {
+        name: name.clone(),
+        raw,
+        kind: "git".clone(),
+        constraint: url.clone(),
+        git_ref: ref.clone(),
+        required_by: "root".clone(),
+        base_dir: "".clone(),
+        dev: false,
+    }
+}
+
+test "git module resolves refs checks out and supports resolver preference" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-git-res-${bpkg.core.random_hex(6)}")
+        let home: str = bpkg.core.path_join(root.clone(), "home")
+        let remote: str = bpkg.core.path_join(root.clone(), "remote")
+        init_git_repo(remote.clone())?
+        write_git_pkg(remote.clone(), "glib", "1.0.0", [], "namespace glib\n\npub fn value() -> u8 { 1u8 }\n")?
+        bpkg.core.fs_write_text(bpkg.core.path_join(remote.clone(), "lib_tests.blood"), "namespace glib\n\ntest \"v\" { assert value() == 1u8 }\n")?
+        commit_git_all(remote.clone(), "v1".clone())?
+        run_git_ok(["tag".clone(), "v1.0.0".clone()], remote.clone())?
+        let url: str = file_url_for(remote.clone())
+
+        let head: str = resolve_commit(home.clone(), url.clone(), "".clone(), false)?
+        let head_main: str = resolve_commit(home.clone(), url.clone(), "main".clone(), false)?
+        let head_tag: str = resolve_commit(home.clone(), url.clone(), "v1.0.0".clone(), false)?
+        let head_sha: str = resolve_commit(home.clone(), url.clone(), head.clone(), false)?
+        assert head.len() == 40u64
+        assert head_main == head && head_tag == head && head_sha == head
+
+        let co: str = ensure_checkout(home.clone(), url.clone(), head.clone(), false)?
+        assert bpkg.core.fs_exists(bpkg.core.path_join(co.clone(), "package.blood"))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(co.clone(), ".git"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(co.clone(), "lib.blood"))
+        let spec: bpkg.manifest.PackageSpec = git_package_spec(home.clone(), url.clone(), "main".clone(), false)?
+        assert spec.name == "glib" && spec.version == "1.0.0"
+
+        let reqs: Vec<bpkg.resolver.Requirement> = [git_req("glib".clone(), url.clone(), "main".clone())]
+        let opts: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions {
+            registry: "http://registry.test".clone(),
+            offline: false,
+            home: home.clone(),
+            include_dev: true,
+            preferred: [],
+        }
+        let cands: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve(reqs.clone(), opts.clone(), "root".clone())?
+        assert cands.len() == 1u64
+        let cand: bpkg.resolver.Candidate = cands[0].clone()
+        assert cand.source == "git" && cand.name == "glib" && cand.version == "1.0.0"
+        assert cand.url == url && cand.git_ref == "main" && cand.commit == head
+        assert cand.path == co && !cand.dev
+
+        bpkg.core.fs_write_text(bpkg.core.path_join(remote.clone(), "lib.blood"), "namespace glib\n\npub fn value() -> u8 { 2u8 }\n")?
+        commit_git_all(remote.clone(), "v2".clone())?
+        let head2: str = resolve_commit(home.clone(), url.clone(), "main".clone(), false)?
+        assert head2 != head
+
+        let pref: bpkg.lockfile.LockedPackage = bpkg.lockfile.LockedPackage {
+            name: "glib".clone(),
+            version: "1.0.0".clone(),
+            source: "git".clone(),
+            registry: "".clone(),
+            url: url.clone(),
+            git_ref: "main".clone(),
+            commit: head.clone(),
+            path: "".clone(),
+            integrity: "".clone(),
+            hash: "".clone(),
+            vendor_hash: "".clone(),
+            dependencies: [],
+            dev: false,
+        }
+        let opts_pref: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions {
+            registry: "http://registry.test".clone(),
+            offline: false,
+            home: home.clone(),
+            include_dev: true,
+            preferred: [pref.clone()],
+        }
+        let cands_pref: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve(reqs.clone(), opts_pref, "root".clone())?
+        assert cands_pref.len() == 1u64 && cands_pref[0].commit == head
+        let cands_new: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve(reqs.clone(), opts.clone(), "root".clone())?
+        assert cands_new.len() == 1u64 && cands_new[0].commit == head2
+
+        let opts_off: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions {
+            registry: "http://registry.test".clone(),
+            offline: true,
+            home: home.clone(),
+            include_dev: true,
+            preferred: [],
+        }
+        let cands_off: Vec<bpkg.resolver.Candidate> = bpkg.resolver.resolve(reqs.clone(), opts_off, "root".clone())?
+        assert cands_off.len() == 1u64 && cands_off[0].commit == head2
+
+        let home2: str = bpkg.core.path_join(root.clone(), "home2")
+        let opts_off2: bpkg.resolver.ResolveOptions = bpkg.resolver.ResolveOptions {
+            registry: "http://registry.test".clone(),
+            offline: true,
+            home: home2.clone(),
+            include_dev: true,
+            preferred: [],
+        }
+        let res: Result<Vec<bpkg.resolver.Candidate>, bpkg.core.AppError> = try bpkg.resolver.resolve(reqs, opts_off2, "root".clone())
+        match res {
+            .Err(e) => assert e.kind == "offline",
+            .Ok(_) => assert false,
+        }
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}
+
+test "project git add install frozen update outdated verify remove" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-git-proj-${bpkg.core.random_hex(6)}")
+        let home: str = bpkg.core.path_join(root.clone(), "home")
+        let remote: str = bpkg.core.path_join(root.clone(), "glib")
+        let app_dir: str = bpkg.core.path_join(root.clone(), "app")
+        init_git_repo(remote.clone())?
+        write_git_pkg(remote.clone(), "glib", "1.0.0", [], "namespace glib\n\npub fn value() -> u8 { 1u8 }\n")?
+        bpkg.core.fs_write_text(bpkg.core.path_join(remote.clone(), "lib_tests.blood"), "namespace glib\n\ntest \"v\" { assert value() == 1u8 }\n")?
+        commit_git_all(remote.clone(), "v1".clone())?
+        let url: str = file_url_for(remote.clone())
+        let head: str = resolve_commit(home.clone(), url.clone(), "main".clone(), false)?
+
+        write_git_pkg(app_dir.clone(), "app", "0.1.0", [], "namespace app\n\npub fn run() -> u8 { 0u8 }\n")?
+        let cfg: bpkg.config.Config = test_cfg_git(home.clone(), false)
+        let off_cfg: bpkg.config.Config = test_cfg_git(home.clone(), true)
+        let add: bpkg.project.AddResult = bpkg.project.add_dependency(cfg.clone(), app_dir.clone(), "git:${url}#main".clone(), false)?
+        assert add.dependency.name == "glib" && add.dependency.kind == "git"
+        assert add.dependency.raw == "git:${url}#main"
+        assert add.result.packages.len() == 1u64 && add.result.installed.contains("glib".clone())
+
+        let lock: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock missing")
+        let locked: bpkg.lockfile.LockedPackage = bpkg.lockfile.find_locked(lock.clone(), "glib".clone()) ?? fail bpkg.core.app_error("test", "glib not locked")
+        assert locked.source == "git" && locked.url == url && locked.git_ref == "main" && locked.commit == head
+        assert locked.version == "1.0.0" && locked.path.len() == 0u64 && locked.hash.len() > 0u64 && locked.vendor_hash.len() > 0u64 && !locked.dev
+        assert bpkg.core.fs_exists(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/glib/lib.blood"))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/glib/lib_tests.blood"))
+        assert bpkg.project.verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+
+        bpkg.core.fs_remove_tree(bpkg.core.path_join(app_dir.clone(), ".bloodpkg"))?
+        let fr: bpkg.project.InstallResult = bpkg.project.install_project(off_cfg.clone(), app_dir.clone(), true)?
+        assert fr.frozen && fr.installed.contains("glib".clone())
+        assert bpkg.project.verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+
+        bpkg.core.fs_write_text(bpkg.core.path_join(remote.clone(), "lib.blood"), "namespace glib\n\npub fn value() -> u8 { 2u8 }\n")?
+        commit_git_all(remote.clone(), "v2".clone())?
+        let head2: str = resolve_commit(home.clone(), url.clone(), "main".clone(), false)?
+        assert head2 != head
+        let rows: Vec<bpkg.project.OutdatedRow> = bpkg.project.outdated_project(cfg.clone(), app_dir.clone())?
+        assert rows.len() == 1u64 && rows[0].name == "glib" && rows[0].source == "git"
+        assert rows[0].wanted.contains(head2[0u64..7u64].clone())
+
+        let inst: bpkg.project.InstallResult = bpkg.project.install_project(cfg.clone(), app_dir.clone(), false)?
+        assert !inst.changed
+        let lock_after_install: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock missing")
+        assert bpkg.lockfile.find_locked(lock_after_install, "glib".clone()) is .Some(lp) && lp.commit == head
+
+        let upd: bpkg.project.InstallResult = bpkg.project.update_project(cfg.clone(), app_dir.clone(), [])?
+        assert upd.installed.contains("glib".clone())
+        let lock_after_update: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock missing")
+        assert bpkg.lockfile.find_locked(lock_after_update.clone(), "glib".clone()) is .Some(lp) && lp.commit == head2
+        let vendored_src: str = bpkg.core.fs_read_text(bpkg.core.path_join(app_dir.clone(), ".bloodpkg/deps/glib/lib.blood"))?
+        assert vendored_src.contains("2u8")
+        assert bpkg.project.verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+
+        bpkg.core.fs_remove_tree(bpkg.core.path_join(app_dir.clone(), ".bloodpkg"))?
+        let fr2: bpkg.project.InstallResult = bpkg.project.install_project(off_cfg.clone(), app_dir.clone(), true)?
+        assert fr2.frozen && fr2.installed.contains("glib".clone())
+        assert bpkg.project.verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+
+        let co: str = checkout_dir(home.clone(), url.clone(), head2.clone())
+        let orig: str = bpkg.core.fs_read_text(bpkg.core.path_join(co.clone(), "lib.blood"))?
+        bpkg.core.fs_write_text(bpkg.core.path_join(co.clone(), "lib.blood"), "namespace glib\n\npub fn value() -> u8 { 9u8 }\n")?
+        let issues: Vec<str> = bpkg.project.verify_project(cfg.clone(), app_dir.clone())?
+        assert issues.len() == 1u64 && issues[0].contains("corrupted")
+        bpkg.core.fs_write_text(bpkg.core.path_join(co.clone(), "lib.blood"), orig.clone())?
+        assert bpkg.project.verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+
+        let rem: bpkg.project.RemoveResult = bpkg.project.remove_dependency(cfg.clone(), app_dir.clone(), "glib".clone())?
+        assert rem.result.removed.contains("glib".clone())
+        let lock_final: bpkg.lockfile.LockFile = bpkg.lockfile.load_lock(app_dir.clone())? ?? fail bpkg.core.app_error("test", "lock missing")
+        assert bpkg.lockfile.find_locked(lock_final, "glib".clone()) is .None
+        assert bpkg.project.verify_project(cfg.clone(), app_dir.clone())?.len() == 0u64
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}
+
+test "global install update uninstall git package" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-glob-git-${bpkg.core.random_hex(6)}")
+        let home: str = bpkg.core.path_join(root.clone(), "home")
+        let glib_dir: str = bpkg.core.path_join(root.clone(), "glib")
+        let tool_dir: str = bpkg.core.path_join(root.clone(), "gtool")
+        init_git_repo(glib_dir.clone())?
+        write_git_pkg(glib_dir.clone(), "glib", "1.0.0", [], "namespace glib\n\npub fn value() -> u8 { 1u8 }\n")?
+        commit_git_all(glib_dir.clone(), "glib v1".clone())?
+        let glib_url: str = file_url_for(glib_dir.clone())
+        init_git_repo(tool_dir.clone())?
+        write_git_bin_pkg(tool_dir.clone(), "gtool", "1.0.0", [("glib".clone(), "git:${glib_url}#main".clone())], "namespace gtool\n\npub fn main() -> u8 { 0u8 }\n")?
+        commit_git_all(tool_dir.clone(), "gtool v1".clone())?
+        let url: str = file_url_for(tool_dir.clone())
+        let head: str = resolve_commit(home.clone(), url.clone(), "main".clone(), false)?
+        let exe: str = bpkg.core.path_join(root.clone(), "fake-bpkg.exe")
+        bpkg.core.fs_write_text(exe.clone(), "fake exe bytes")?
+        let cfg: bpkg.config.Config = test_cfg_git(home.clone(), false)
+
+        let r: bpkg.global.GlobalInstallResult = bpkg.global.install_global_spec(cfg.clone(), "git:${url}#main".clone(), exe.clone(), false)?
+        assert r.changed && !r.already_installed && !r.updated
+        assert r.package.name == "gtool" && r.package.version == "1.0.0"
+        assert r.package.source == "git" && r.package.url == url && r.package.git_ref == "main" && r.package.commit == head
+        assert r.package.bins.len() == 1u64 && r.package.bins[0].command == "gtool"
+        assert r.package.dependencies.contains("glib".clone())
+        let pkg_dir: str = bpkg.core.path_join(home.clone(), r.package.dir.clone())
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "package.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "main.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "workspace.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "bloodpkg.lock"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), ".bloodpkg/deps/glib/lib.blood"))
+        assert bpkg.core.fs_exists(bpkg.global.shim_path(home.clone(), "gtool".clone()))
+        let j: str = bpkg.global.global_package_to_json(r.package.clone())
+        assert j.contains("\"source\": \"git\"") && j.contains("\"url\":") && j.contains("\"commit\":")
+        let st: bpkg.global.GlobalState = bpkg.global.load_state(home.clone())?
+        assert bpkg.global.find_package(st.clone(), "gtool".clone()) is .Some(gp) && gp.source == "git" && gp.commit == head
+        assert bpkg.global.find_bin(st.clone(), "gtool".clone()) is .Some(pair) && pair.0.name == "gtool"
+
+        let r2: bpkg.global.GlobalInstallResult = bpkg.global.install_global_spec(cfg.clone(), "git:${url}#main".clone(), exe.clone(), false)?
+        assert r2.already_installed && !r2.changed && !r2.updated
+        let r3: bpkg.global.GlobalInstallResult = bpkg.global.install_global_spec(cfg.clone(), "git:${url}#main".clone(), exe.clone(), true)?
+        assert r3.changed && !r3.already_installed
+        let off_cfg: bpkg.config.Config = test_cfg_git(home.clone(), true)
+        let r4: bpkg.global.GlobalInstallResult = bpkg.global.install_global_spec(off_cfg, "git:${url}#main".clone(), exe.clone(), false)?
+        assert r4.already_installed && !r4.changed
+
+        let bad: Result<bpkg.global.GlobalInstallResult, bpkg.core.AppError> = try bpkg.global.install_global_spec(cfg.clone(), "other@git:${url}#main".clone(), exe.clone(), false)
+        match bad {
+            .Err(e) => assert e.kind == "manifest_error" && e.message.contains("gtool"),
+            .Ok(_) => assert false,
+        }
+
+        bpkg.core.fs_write_text(bpkg.core.path_join(tool_dir.clone(), "main.blood"), "namespace gtool\n\npub fn main() -> u8 { 2u8 }\n")?
+        commit_git_all(tool_dir.clone(), "gtool v2".clone())?
+        let head2: str = resolve_commit(home.clone(), url.clone(), "main".clone(), false)?
+        assert head2 != head
+        let ups: Vec<bpkg.global.GlobalInstallResult> = bpkg.global.update_global(cfg.clone(), "gtool".clone(), exe.clone())?
+        assert ups.len() == 1u64 && ups[0].changed && !ups[0].already_installed && ups[0].updated
+        assert ups[0].package.commit == head2 && ups[0].package.version == "1.0.0"
+        let st2: bpkg.global.GlobalState = bpkg.global.load_state(home.clone())?
+        assert bpkg.global.find_package(st2.clone(), "gtool".clone()) is .Some(gp2) && gp2.commit == head2
+        let ups2: Vec<bpkg.global.GlobalInstallResult> = bpkg.global.update_global(cfg.clone(), "".clone(), exe.clone())?
+        assert ups2.len() == 1u64 && ups2[0].already_installed && !ups2[0].changed && !ups2[0].updated
+
+        let un: bpkg.global.GlobalUninstallResult = bpkg.global.uninstall_global(cfg.clone(), "gtool".clone())?
+        assert un.name == "gtool" && un.removed_bins.contains("gtool".clone())
+        assert !bpkg.core.fs_exists(bpkg.global.shim_path(home.clone(), "gtool".clone()))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(home.clone(), "global/packages/gtool"))
+        assert bpkg.global.load_state(home.clone())?.packages.len() == 0u64
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}

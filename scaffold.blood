@@ -1,0 +1,120 @@
+namespace bpkg.scaffold
+
+pub struct InitResult {
+    pub dir: str,
+    pub name: str,
+    pub version: str,
+    pub kind: str,
+    pub files: Vec<str>,
+}
+
+pub fn sanitize_name(raw: str) -> str {
+    let low: str = bpkg.core.lower_ascii(raw.trim().clone())
+    let out: str = ""
+    for i in 0u64..low.len() {
+        let b: u8 = low.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if ok {
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_byte(mut out, '_')
+        }
+    }
+    if out.len() == 0u64 {
+        return "pkg".clone()
+    }
+    let c0: u8 = out.byte(0u64)
+    if !(c0 >= 'a' && c0 <= 'z') {
+        out = "pkg_${out}".clone()
+    }
+    if out.len() > 120u64 {
+        out = out[0u64..120u64].clone()
+    }
+    if !bpkg.core.is_valid_registry_name(out.clone()) {
+        out = "pkg_${out}".clone()
+        if out.len() > 120u64 {
+            out = out[0u64..120u64].clone()
+        }
+    }
+    if !bpkg.core.is_valid_registry_name(out.clone()) {
+        return "pkg".clone()
+    }
+    out
+}
+
+fn write_if_missing(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    if bpkg.core.fs_exists(path.clone()) {
+        return false
+    }
+    bpkg.core.fs_write_atomic(path, text)?
+    true
+}
+
+pub fn init_project(target_dir: str, explicit_name: str, want_bin: bool) -> InitResult needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    let cwd: str = bpkg.project.current_dir()?
+    let dir: str = if target_dir.len() == 0u64 {
+        cwd.clone()
+    } else if bpkg.core.is_abs_path(target_dir.clone()) {
+        bpkg.core.clean_rel(target_dir.clone())
+    } else {
+        bpkg.core.clean_rel(bpkg.core.path_join(cwd.clone(), target_dir.clone()))
+    }
+    let name: str = if explicit_name.len() > 0u64 {
+        let n: str = explicit_name.trim().clone()
+        if !bpkg.core.is_valid_registry_name(n.clone()) {
+            fail bpkg.core.AppError { kind: "manifest_error", message: "invalid package name \"${explicit_name}\" (use lowercase letters, digits and underscores, starting with a letter)" }
+        }
+        n
+    } else {
+        sanitize_name(bpkg.core.path_basename(dir.clone()))
+    }
+    if bpkg.core.fs_exists(bpkg.core.path_join(dir.clone(), "package.blood")) {
+        fail bpkg.core.AppError { kind: "already_exists", message: "package.blood already exists in ${dir}" }
+    }
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    let kind: str = if want_bin { "bin" } else { "lib" }
+    let files: Vec<str> = []
+    let pb: str = if want_bin {
+        "Package {\n    name: \"${name}\"\n    version: \"0.1.0\"\n    entry: \"${name}.main\"\n}\n"
+    } else {
+        "Package {\n    name: \"${name}\"\n    version: \"0.1.0\"\n}\n"
+    }
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "package.blood"), pb)?
+    files.push("package.blood".clone())
+    let m = bpkg.manifest.default_manifest()
+    m.description = "A Blood package managed with bpkg".clone()
+    m.license = "MIT".clone()
+    m.keywords = ["blood".clone()]
+    m.scripts.push(bpkg.manifest.ScriptEntry { name: "check".clone(), command: "blood check".clone() })
+    m.scripts.push(bpkg.manifest.ScriptEntry { name: "test".clone(), command: "blood test".clone() })
+    if want_bin {
+        m.bin.push(bpkg.manifest.BinEntry { command: name.clone(), entry: "${name}.main" })
+        m.scripts.push(bpkg.manifest.ScriptEntry { name: "build".clone(), command: "blood build -o dist/${name}.exe".clone() })
+    }
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    files.push("bloodpkg.json".clone())
+    if want_bin {
+        let main_src: str = "namespace ${name}\n\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        std.sys.Stdio.write_out(\"hello from ${name}\\n\") catch { _ => () }\n    }\n    0u8\n}\n"
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "main.blood"), main_src)?
+        files.push("main.blood".clone())
+        let test_src: str = "namespace ${name}\n\ntest \"package builds\" {\n    assert true\n}\n"
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "main_tests.blood"), test_src)?
+        files.push("main_tests.blood".clone())
+    } else {
+        let lib_src: str = "namespace ${name}\n\npub fn hello() -> str {\n    \"hello from ${name}\"\n}\n"
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "lib.blood"), lib_src)?
+        files.push("lib.blood".clone())
+        let test_src: str = "namespace ${name}\n\ntest \"hello returns greeting\" {\n    assert hello() == \"hello from ${name}\"\n}\n"
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "lib_tests.blood"), test_src)?
+        files.push("lib_tests.blood".clone())
+    }
+    let readme: str = "# ${name}\n\nA Blood package managed with bpkg.\n\n## Usage\n\n```sh\nbpkg install\nbpkg run check\nbpkg run test\n```\n"
+    if write_if_missing(bpkg.core.path_join(dir.clone(), "README.md"), readme)? {
+        files.push("README.md".clone())
+    }
+    let gitignore: str = ".blood/\n.bloodpkg/\ndist/\n*.exe\n*.dll\n*.pdb\n*.lib\n*.exp\n*.o\n*.obj\n"
+    if write_if_missing(bpkg.core.path_join(dir.clone(), ".gitignore"), gitignore)? {
+        files.push(".gitignore".clone())
+    }
+    InitResult { dir: dir.clone(), name: name.clone(), version: "0.1.0".clone(), kind: kind.clone(), files }
+}

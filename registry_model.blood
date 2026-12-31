@@ -1,0 +1,321 @@
+namespace bpkg.registry
+
+pub struct VersionMeta {
+    pub name: str,
+    pub version: str,
+    pub description: str,
+    pub license: str,
+    pub authors: Vec<str>,
+    pub repository: str,
+    pub homepage: str,
+    pub keywords: Vec<str>,
+    pub entry: str,
+    pub bin: Vec<bpkg.manifest.BinEntry>,
+    pub dependencies: Vec<bpkg.manifest.Dependency>,
+    pub dev_dependencies: Vec<bpkg.manifest.Dependency>,
+    pub scripts: Vec<bpkg.manifest.ScriptEntry>,
+    pub blood: str,
+    pub integrity: str,
+    pub size: u64,
+    pub published_at: str,
+    pub publisher: str,
+    pub yanked: bool,
+}
+
+pub struct PackageInfo {
+    pub name: str,
+    pub description: str,
+    pub license: str,
+    pub repository: str,
+    pub homepage: str,
+    pub keywords: Vec<str>,
+    pub latest: str,
+    pub versions: Vec<VersionMeta>,
+}
+
+pub struct SearchSummary {
+    pub name: str,
+    pub description: str,
+    pub latest: str,
+    pub license: str,
+    pub keywords: Vec<str>,
+    pub version_count: u64,
+    pub updated_at: str,
+}
+
+pub struct SearchResult {
+    pub packages: Vec<SearchSummary>,
+    pub total: u64,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+fn deps_to_pairs(deps: Vec<bpkg.manifest.Dependency>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in deps {
+        out.push((d.name.clone(), d.raw.clone()))
+    }
+    out
+}
+
+fn bins_to_pairs(bins: Vec<bpkg.manifest.BinEntry>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in bins {
+        out.push((b.command.clone(), b.entry.clone()))
+    }
+    out
+}
+
+fn scripts_to_pairs(scripts: Vec<bpkg.manifest.ScriptEntry>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in scripts {
+        out.push((s.name.clone(), s.command.clone()))
+    }
+    out
+}
+
+/// Compact JSON serialization of a VersionMeta record.
+pub fn version_meta_to_json(m: VersionMeta) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"name\": ${bpkg.core.json_quote(m.name)}")
+    fields.push("\"version\": ${bpkg.core.json_quote(m.version)}")
+    if m.description.len() > 0u64 {
+        fields.push("\"description\": ${bpkg.core.json_quote(m.description)}")
+    }
+    if m.license.len() > 0u64 {
+        fields.push("\"license\": ${bpkg.core.json_quote(m.license)}")
+    }
+    if m.authors.len() > 0u64 {
+        fields.push("\"authors\": ${bpkg.core.json_str_list(m.authors)}")
+    }
+    if m.repository.len() > 0u64 {
+        fields.push("\"repository\": ${bpkg.core.json_quote(m.repository)}")
+    }
+    if m.homepage.len() > 0u64 {
+        fields.push("\"homepage\": ${bpkg.core.json_quote(m.homepage)}")
+    }
+    if m.keywords.len() > 0u64 {
+        fields.push("\"keywords\": ${bpkg.core.json_str_list(m.keywords)}")
+    }
+    if m.entry.len() > 0u64 {
+        fields.push("\"entry\": ${bpkg.core.json_quote(m.entry)}")
+    }
+    if m.bin.len() > 0u64 {
+        fields.push("\"bin\": ${bpkg.core.json_str_map(bins_to_pairs(m.bin))}")
+    }
+    if m.dependencies.len() > 0u64 {
+        fields.push("\"dependencies\": ${bpkg.core.json_str_map(deps_to_pairs(m.dependencies))}")
+    }
+    if m.dev_dependencies.len() > 0u64 {
+        fields.push("\"devDependencies\": ${bpkg.core.json_str_map(deps_to_pairs(m.dev_dependencies))}")
+    }
+    if m.scripts.len() > 0u64 {
+        fields.push("\"scripts\": ${bpkg.core.json_str_map(scripts_to_pairs(m.scripts))}")
+    }
+    if m.blood.len() > 0u64 {
+        fields.push("\"blood\": ${bpkg.core.json_quote(m.blood)}")
+    }
+    fields.push("\"integrity\": ${bpkg.core.json_quote(m.integrity)}")
+    fields.push("\"size\": ${bpkg.core.u64_str(m.size)}")
+    fields.push("\"publishedAt\": ${bpkg.core.json_quote(m.published_at)}")
+    if m.publisher.len() > 0u64 {
+        fields.push("\"publisher\": ${bpkg.core.json_quote(m.publisher)}")
+    }
+    fields.push("\"yanked\": ${if m.yanked { "true" } else { "false" }}")
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(fields[i].clone())
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+fn parse_deps_field(v: std.json.Value, key: str) -> Vec<bpkg.manifest.Dependency> fails { bpkg.core.AppError } {
+    let out: Vec<bpkg.manifest.Dependency> = []
+    for (name, raw) in move bpkg.core.jstr_map(v, key) {
+        out.push(bpkg.manifest.make_dependency(name, raw)?)
+    }
+    out
+}
+
+pub fn parse_version_meta(v: std.json.Value) -> VersionMeta fails { bpkg.core.AppError } {
+    let m = VersionMeta {
+        name: bpkg.core.jstr(v, "name"),
+        version: bpkg.core.jstr(v, "version"),
+        description: bpkg.core.jstr(v, "description"),
+        license: bpkg.core.jstr(v, "license"),
+        authors: bpkg.core.jstr_list(v, "authors"),
+        repository: bpkg.core.jstr(v, "repository"),
+        homepage: bpkg.core.jstr(v, "homepage"),
+        keywords: bpkg.core.jstr_list(v, "keywords"),
+        entry: bpkg.core.jstr(v, "entry"),
+        bin: [],
+        dependencies: [],
+        dev_dependencies: [],
+        scripts: [],
+        blood: bpkg.core.jstr(v, "blood"),
+        integrity: bpkg.core.jstr(v, "integrity"),
+        size: bpkg.core.ju64(v, "size"),
+        published_at: bpkg.core.jstr(v, "publishedAt"),
+        publisher: bpkg.core.jstr(v, "publisher"),
+        yanked: bpkg.core.jbool(v, "yanked"),
+    }
+    for (cmd, entry) in move bpkg.core.jstr_map(v, "bin") {
+        m.bin.push(bpkg.manifest.BinEntry { command: cmd, entry })
+    }
+    m.dependencies = parse_deps_field(v, "dependencies")?
+    m.dev_dependencies = parse_deps_field(v, "devDependencies")?
+    for (name, command) in move bpkg.core.jstr_map(v, "scripts") {
+        m.scripts.push(bpkg.manifest.ScriptEntry { name, command })
+    }
+    if m.name.len() == 0u64 || m.version.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "json_error", message: "registry metadata is missing name or version" }
+    }
+    m
+}
+
+pub fn package_info_to_json(info: PackageInfo) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"name\": ${bpkg.core.json_quote(info.name)}")
+    if info.description.len() > 0u64 {
+        fields.push("\"description\": ${bpkg.core.json_quote(info.description)}")
+    }
+    if info.license.len() > 0u64 {
+        fields.push("\"license\": ${bpkg.core.json_quote(info.license)}")
+    }
+    if info.repository.len() > 0u64 {
+        fields.push("\"repository\": ${bpkg.core.json_quote(info.repository)}")
+    }
+    if info.homepage.len() > 0u64 {
+        fields.push("\"homepage\": ${bpkg.core.json_quote(info.homepage)}")
+    }
+    if info.keywords.len() > 0u64 {
+        fields.push("\"keywords\": ${bpkg.core.json_str_list(info.keywords)}")
+    }
+    fields.push("\"latest\": ${bpkg.core.json_quote(info.latest)}")
+    if info.latest.len() > 0u64 {
+        fields.push("\"distTags\": {\"latest\": ${bpkg.core.json_quote(info.latest)}}")
+    }
+    let versions: Vec<str> = []
+    for ver in info.versions {
+        versions.push(version_meta_to_json(ver))
+    }
+    fields.push("\"versions\": ${bpkg.core.json_array_raw(versions)}")
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(fields[i].clone())
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_package_info(v: std.json.Value) -> PackageInfo fails { bpkg.core.AppError } {
+    let info = PackageInfo {
+        name: bpkg.core.jstr(v, "name"),
+        description: bpkg.core.jstr(v, "description"),
+        license: bpkg.core.jstr(v, "license"),
+        repository: bpkg.core.jstr(v, "repository"),
+        homepage: bpkg.core.jstr(v, "homepage"),
+        keywords: bpkg.core.jstr_list(v, "keywords"),
+        latest: bpkg.core.jstr(v, "latest"),
+        versions: [],
+    }
+    for item in move bpkg.core.jlist(v, "versions") {
+        info.versions.push(parse_version_meta(item)?)
+    }
+    if info.name.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "json_error", message: "registry package record is missing name" }
+    }
+    info
+}
+
+fn search_summary_to_json(s: SearchSummary) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"name\": ${bpkg.core.json_quote(s.name)}")
+    if s.description.len() > 0u64 {
+        fields.push("\"description\": ${bpkg.core.json_quote(s.description)}")
+    }
+    fields.push("\"latest\": ${bpkg.core.json_quote(s.latest)}")
+    if s.license.len() > 0u64 {
+        fields.push("\"license\": ${bpkg.core.json_quote(s.license)}")
+    }
+    if s.keywords.len() > 0u64 {
+        fields.push("\"keywords\": ${bpkg.core.json_str_list(s.keywords)}")
+    }
+    fields.push("\"versionCount\": ${bpkg.core.u64_str(s.version_count)}")
+    fields.push("\"updatedAt\": ${bpkg.core.json_quote(s.updated_at)}")
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(fields[i].clone())
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+pub fn search_result_to_json(r: SearchResult) -> str {
+    let items: Vec<str> = []
+    for s in r.packages {
+        items.push(search_summary_to_json(s))
+    }
+    "{\"packages\": ${bpkg.core.json_array_raw(items)}, \"total\": ${bpkg.core.u64_str(r.total)}, \"limit\": ${bpkg.core.u64_str(r.limit)}, \"offset\": ${bpkg.core.u64_str(r.offset)}}"
+}
+
+pub fn parse_search_result(v: std.json.Value) -> SearchResult fails { bpkg.core.AppError } {
+    let r = SearchResult {
+        packages: [],
+        total: bpkg.core.ju64(v, "total"),
+        limit: bpkg.core.ju64(v, "limit"),
+        offset: bpkg.core.ju64(v, "offset"),
+    }
+    for item in move bpkg.core.jlist(v, "packages") {
+        r.packages.push(SearchSummary {
+            name: bpkg.core.jstr(item, "name"),
+            description: bpkg.core.jstr(item, "description"),
+            latest: bpkg.core.jstr(item, "latest"),
+            license: bpkg.core.jstr(item, "license"),
+            keywords: bpkg.core.jstr_list(item, "keywords"),
+            version_count: bpkg.core.ju64(item, "versionCount"),
+            updated_at: bpkg.core.jstr(item, "updatedAt"),
+        })
+    }
+    r
+}
+
+/// Returns the latest usable version: highest non-yanked stable, else highest
+/// non-yanked prerelease, else highest overall. Assumes versions are sorted
+/// descending by SemVer precedence.
+pub fn pick_latest(versions: Vec<VersionMeta>) -> Option<VersionMeta> {
+    for m in versions.clone() {
+        if !m.yanked && !bpkg.versions.is_prerelease(m.version) {
+            return .Some(m.clone())
+        }
+    }
+    for m in versions.clone() {
+        if !m.yanked {
+            return .Some(m.clone())
+        }
+    }
+    if versions.len() > 0u64 {
+        return .Some(versions[0].clone())
+    }
+    .None
+}
+
+pub fn pretty_json(text: str) -> str {
+    std.json.format_pretty(text.clone()) catch { _ => text.clone() }
+}

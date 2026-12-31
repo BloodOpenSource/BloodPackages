@@ -1,0 +1,172 @@
+namespace bpkg.archive
+
+/// Matches a slash-separated path against a glob supporting `**`, `*` and `?`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    glob_rec(pattern, 0u64, text, 0u64)
+}
+
+fn glob_rec(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    if pi >= pat.len() {
+        return ti >= txt.len()
+    }
+    let pc: u8 = pat.byte(pi)
+    if pc == '*' {
+        if pi + 1u64 < pat.len() && pat.byte(pi + 1u64) == '*' {
+            // '**' matches any sequence, including '/'.
+            let next_pi: u64 = pi + 2u64
+            while next_pi < pat.len() && pat.byte(next_pi) == '*' {
+                next_pi += 1u64
+            }
+            if next_pi < pat.len() && pat.byte(next_pi) == '/' {
+                if glob_rec(pat, next_pi + 1u64, txt, ti) {
+                    return true
+                }
+            }
+            let k: u64 = ti
+            while k <= txt.len() {
+                if glob_rec(pat, next_pi, txt, k) {
+                    return true
+                }
+                k += 1u64
+            }
+            return false
+        }
+        let k: u64 = ti
+        while k <= txt.len() {
+            if glob_rec(pat, pi + 1u64, txt, k) {
+                return true
+            }
+            if k == txt.len() || txt.byte(k) == '/' {
+                break
+            }
+            k += 1u64
+        }
+        return false
+    }
+    if ti >= txt.len() {
+        return false
+    }
+    if pc == '?' {
+        return txt.byte(ti) != '/' && glob_rec(pat, pi + 1u64, txt, ti + 1u64)
+    }
+    if txt.byte(ti) == pc {
+        return glob_rec(pat, pi + 1u64, txt, ti + 1u64)
+    }
+    false
+}
+
+fn matches_include(patterns: Vec<str>, rel: str) -> bool {
+    for raw in patterns {
+        let pat: str = bpkg.core.trim_suffix(bpkg.core.trim_prefix(raw.trim(), "./"), "/")
+        if pat.len() == 0u64 {
+            continue
+        }
+        if rel == pat || rel.starts_with("${pat}/") || glob_match(pat, rel) {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_archive_files(root: str, prefix: str, patterns: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let entries = bpkg.core.fs_list(root)?
+    for e in entries {
+        let rel: str = if prefix.len() == 0u64 { e.name.clone() } else { "${prefix}/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if !bpkg.core.skip_copy_dir(e.name) {
+                    collect_archive_files(bpkg.core.path_join(root, e.name), rel, patterns.clone(), mut out)?
+                }
+            }
+            .File => {
+                if rel == "workspace.blood" {
+                    continue
+                }
+                if !bpkg.core.skip_copy_file(e.name) && (patterns.len() == 0u64 || matches_include(patterns, rel)) {
+                    out.push(rel)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Builds a deterministic ZIP archive of a package directory.
+pub fn create_package_zip(root: str, include: Vec<str>) -> Vec<u8> needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let files: Vec<str> = []
+    collect_archive_files(root, "", include, mut files)?
+    files.sort()
+    if files.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "archive_error", message: "no files to archive in ${root}" }
+    }
+    if files.len() > 16384u64 {
+        fail bpkg.core.AppError { kind: "archive_error", message: "package has too many files to archive" }
+    }
+    let ar = zip.Archive.new()
+    for rel in files {
+        let data: Vec<u8> = bpkg.core.fs_read_bytes(bpkg.core.path_join(root, rel))?
+        ar.put(rel.clone(), data, .Deflated) catch {
+            _ => fail bpkg.core.AppError { kind: "archive_error", message: "cannot add ${rel} to archive" }
+        }
+    }
+    zip.Archive.to_bytes(ar)
+}
+
+fn valid_zip_path(p: str) -> bool {
+    if p.len() == 0u64 || p.len() > 1024u64 {
+        return false
+    }
+    if p.starts_with("/") || p.starts_with("\\") || p.contains("\\") || p.contains(":") {
+        return false
+    }
+    let n: u64 = p.len()
+    let i: u64 = 0u64
+    while i < n {
+        if p.byte(i) == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    for seg in p.split("/") {
+        if seg == "" || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts a package ZIP safely: only regular files with clean relative paths
+/// are written, symlinks and traversal attempts are rejected.
+pub fn extract_zip(data: [u8], dest: str) needs { std.sys.Fs } fails { bpkg.core.AppError } {
+    let opts = zip.Options.default()
+    let ar = zip.Archive.from_bytes_with(data, opts) catch {
+        _ => fail bpkg.core.AppError { kind: "invalid_archive", message: "invalid package archive" }
+    }
+    let entries = zip.Archive.entries(ar)
+    if entries.len() > 16384u64 {
+        fail bpkg.core.AppError { kind: "invalid_archive", message: "archive contains too many entries" }
+    }
+    bpkg.core.fs_make_dir_all(dest)?
+    for e in entries {
+        let path: str = e.path.clone()
+        let mode: u64 = (e.external_attrs.to_u64() >> 16u64) & 0xF000u64
+        if mode == 0xA000u64 {
+            fail bpkg.core.AppError { kind: "invalid_archive", message: "archive entry ${path} is a symlink" }
+        }
+        if path.ends_with("/") {
+            continue
+        }
+        if !valid_zip_path(path) {
+            fail bpkg.core.AppError { kind: "invalid_archive", message: "archive entry \"${path}\" has an unsafe path" }
+        }
+        let bytes: Vec<u8> = zip.Archive.bytes(ar, path.clone(), opts) catch {
+            _ => fail bpkg.core.AppError { kind: "invalid_archive", message: "cannot decode archive entry ${path}" }
+        }
+        bpkg.core.fs_write_bytes(bpkg.core.path_join(dest, path), bytes)?
+    }
+}
+
+pub fn verify_integrity(data: [u8], expected: str) -> bool {
+    let actual: str = bpkg.core.hash_bytes(data)
+    actual == expected
+}

@@ -1,0 +1,46 @@
+namespace bpkg.archive
+
+test "archive glob matching" {
+    assert glob_match("*.blood", "lib.blood")
+    assert !glob_match("*.blood", "src/lib.blood")
+    assert glob_match("src/**", "src/a/b.blood")
+    assert glob_match("src/**/*.blood", "src/a/b.blood")
+    assert glob_match("src/?.blood", "src/a.blood")
+    assert !glob_match("src/?.blood", "src/ab.blood")
+}
+
+test "archive zip roundtrip and safety" {
+    provide { std.sys.Host } {
+        let dir = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-archive-test-${bpkg.core.random_hex(6)}")
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir, "package.blood"), "Package { name: \"demo\" }\n")?
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir, "lib.blood"), "namespace demo\n")?
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir, "src/a.blood"), "namespace demo.a\n")?
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir, ".bloodpkg/deps/x.txt"), "skip")?
+        bpkg.core.fs_write_text(bpkg.core.path_join(dir, "bloodpkg.lock"), "skip")?
+        let zip1 = create_package_zip(dir, [])?
+        let zip2 = create_package_zip(dir, [])?
+        assert zip1 == zip2
+        let out = "${dir}-out"
+        extract_zip(zip1, out)?
+        assert bpkg.core.fs_read_text(bpkg.core.path_join(out, "package.blood"))? == "Package { name: \"demo\" }\n"
+        assert bpkg.core.fs_read_text(bpkg.core.path_join(out, "src/a.blood"))? == "namespace demo.a\n"
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(out, "bloodpkg.lock"))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(out, ".bloodpkg"))
+        let only: Vec<str> = ["package.blood", "src/**"]
+        let partial = create_package_zip(dir, only)?
+        let out2 = "${dir}-out2"
+        extract_zip(partial, out2)?
+        assert bpkg.core.fs_exists(bpkg.core.path_join(out2, "src/a.blood"))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(out2, "lib.blood"))
+        // Malicious path in an archive must be refused.
+        let evil = zip.Archive.new()
+        let put_res = try evil.put("../evil.txt", std.bytes.of_str("boom"), .Stored)
+        assert put_res is .Ok
+        let evil_bytes = zip.Archive.to_bytes(evil)
+        let refused = try extract_zip(evil_bytes, "${dir}-evil")
+        assert refused is .Err
+        bpkg.core.fs_remove_tree(dir)?
+        bpkg.core.fs_remove_tree(out)?
+        bpkg.core.fs_remove_tree(out2)?
+    }
+}

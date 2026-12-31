@@ -1,0 +1,204 @@
+namespace bpkg.git
+
+pub struct GitRun {
+    pub ok: bool,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+fn run_git(args: Vec<str>, cwd: str) -> GitRun needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return GitRun { ok: false, stdout: "".clone(), stderr: "git could not be started (is git on PATH?)".clone() }
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    GitRun { ok, stdout: out.stdout.trim().clone(), stderr: out.stderr.trim().clone() }
+}
+
+/// Git for Windows accepts file://C:/path rather than file:///C:/path.
+pub fn git_url_arg(url: str) -> str {
+    if std.os.windows() && url.starts_with("file:///") {
+        let rest: str = url[8u64..url.len()].clone()
+        if rest.len() >= 2u64 && rest.byte(1u64) == ':' {
+            return "file://${rest}"
+        }
+    }
+    url.clone()
+}
+
+fn url_key(url: str) -> str {
+    let h: str = bpkg.core.hash_text(url.clone())
+    if h.len() > 7u64 {
+        return h[7u64..h.len()].clone()
+    }
+    h
+}
+
+pub fn repo_dir(home: str, url: str) -> str {
+    bpkg.core.path_join(home.clone(), "cache/git/repos/${url_key(url.clone())}")
+}
+
+pub fn checkout_dir(home: str, url: str, commit: str) -> str {
+    bpkg.core.path_join(home.clone(), "cache/git/checkouts/${url_key(url.clone())}/${commit}")
+}
+
+fn git_err(message: str) -> bpkg.core.AppError {
+    bpkg.core.app_error("git_error", message)
+}
+
+/// Ensures a mirror clone of url exists in the cache, fetching updates when online.
+pub fn ensure_repo(home: str, url: str, offline: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let repo: str = repo_dir(home.clone(), url.clone())
+    if bpkg.core.fs_is_dir(repo.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(repo.clone(), "HEAD")) {
+        if !offline {
+            let _ = run_git(["remote".clone(), "update".clone(), "--prune".clone()], repo.clone())
+        }
+        return repo
+    }
+    if bpkg.core.fs_is_dir(repo.clone()) {
+        bpkg.core.fs_remove_tree(repo.clone())?
+    }
+    if offline {
+        fail bpkg.core.AppError { kind: "offline", message: "git repository ${url} is not cached; run this command online first" }
+    }
+    let parent: str = bpkg.core.path_dirname(repo.clone()) ?? "."
+    bpkg.core.fs_make_dir_all(parent)?
+    let arg: str = git_url_arg(url.clone())
+    let r: GitRun = run_git(["clone".clone(), "--mirror".clone(), arg.clone(), repo.clone()], "".clone())
+    if !r.ok {
+        bpkg.core.fs_remove_tree(repo.clone()) catch { _ => () }
+        fail git_err("cannot clone ${url}: ${r.stderr}")
+    }
+    repo
+}
+
+fn rev_parse(repo: str, spec: str) -> Option<str> needs { std.sys.Process } {
+    let r: GitRun = run_git(["rev-parse".clone(), "--verify".clone(), spec.clone()], repo.clone())
+    if r.ok && r.stdout.len() >= 40u64 {
+        return .Some(r.stdout.clone())
+    }
+    .None
+}
+
+/// Resolves a branch, tag, ref or commit to a full commit SHA.
+pub fn resolve_commit(home: str, url: str, ref_raw: str, offline: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let repo: str = ensure_repo(home.clone(), url.clone(), offline)?
+    let want: str = if ref_raw.len() == 0u64 { "HEAD".clone() } else { ref_raw.clone() }
+    if rev_parse(repo.clone(), "${want}^{commit}") is .Some(sha) {
+        return sha
+    }
+    if rev_parse(repo.clone(), "refs/heads/${want}^{commit}") is .Some(sha) {
+        return sha
+    }
+    if rev_parse(repo.clone(), "refs/tags/${want}^{commit}") is .Some(sha) {
+        return sha
+    }
+    fail git_err("cannot resolve git ref \"${ref_raw}\" in ${url} (run `bpkg update` after fetching the repository)")
+}
+
+/// Returns a cached clean source tree (no .git directory) at commit.
+pub fn ensure_checkout(home: str, url: str, commit: str, offline: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    if commit.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "git dependency ${url} has no resolved commit" }
+    }
+    let final: str = checkout_dir(home.clone(), url.clone(), commit.clone())
+    if bpkg.core.fs_is_dir(final.clone()) && bpkg.core.fs_exists(bpkg.core.path_join(final.clone(), "package.blood")) {
+        return final
+    }
+    let repo: str = ensure_repo(home.clone(), url.clone(), offline)?
+    let check: GitRun = run_git(["cat-file".clone(), "-e".clone(), "${commit}^{commit}".clone()], repo.clone())
+    if !check.ok {
+        fail git_err("commit ${commit} for ${url} is not available in the git cache")
+    }
+    let tmp: str = bpkg.core.path_join(bpkg.core.path_join(home.clone(), "cache/tmp"), "git-${bpkg.core.random_hex(8)}")
+    bpkg.core.fs_remove_tree(tmp.clone())?
+    let clone_r: GitRun = run_git(["-c".clone(), "core.autocrlf=false".clone(), "clone".clone(), "--no-checkout".clone(), repo.clone(), tmp.clone()], "".clone())
+    if !clone_r.ok {
+        bpkg.core.fs_remove_tree(tmp.clone()) catch { _ => () }
+        fail git_err("cannot create checkout for ${url}: ${clone_r.stderr}")
+    }
+    let co: GitRun = run_git(["-c".clone(), "core.autocrlf=false".clone(), "checkout".clone(), "--detach".clone(), commit.clone()], tmp.clone())
+    if !co.ok {
+        bpkg.core.fs_remove_tree(tmp.clone()) catch { _ => () }
+        fail git_err("cannot checkout ${commit} for ${url}: ${co.stderr}")
+    }
+    let dotgit: str = bpkg.core.path_join(tmp.clone(), ".git")
+    if bpkg.core.fs_exists(dotgit.clone()) {
+        bpkg.core.fs_remove_tree(dotgit.clone()) catch { _ => () }
+    }
+    bpkg.core.fs_remove_tree(final.clone())?
+    let parent: str = bpkg.core.path_dirname(final.clone()) ?? "."
+    bpkg.core.fs_make_dir_all(parent)?
+    bpkg.core.fs_rename(tmp.clone(), final.clone()) catch {
+        e => {
+            bpkg.core.fs_remove_tree(tmp.clone()) catch { _ => () }
+            fail e
+        }
+    }
+    final
+}
+
+/// Loads the package spec of a git dependency at the resolved commit.
+pub fn git_package_spec(home: str, url: str, ref_raw: str, offline: bool) -> bpkg.manifest.PackageSpec needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let commit: str = resolve_commit(home.clone(), url.clone(), ref_raw.clone(), offline)?
+    let dir: str = ensure_checkout(home.clone(), url.clone(), commit.clone(), offline)?
+    bpkg.manifest.load_package_spec(dir)?
+}
+
+/// True when raw looks like a git dependency spec (git:/git+/github:/bare URL/name@git:...).
+pub fn is_git_spec(raw: str) -> bool {
+    let t: str = raw.trim().clone()
+    if t.starts_with("github:") || t.starts_with("git:") || t.starts_with("git+") {
+        return true
+    }
+    if bpkg.core.split_last(t.clone(), "@") is .Some(pair) {
+        let r: str = pair.1.trim().clone()
+        if r.starts_with("github:") || r.starts_with("git:") || r.starts_with("git+") || r.contains("://") {
+            return true
+        }
+    }
+    t.contains("://")
+}
+
+/// Parses a git dependency spec, fetches its package spec to determine the
+/// package name, and validates any explicit name@ prefix.
+pub fn dependency_from_spec(home: str, offline: bool, raw: str) -> bpkg.manifest.Dependency needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bpkg.core.AppError } {
+    let t: str = raw.trim().clone()
+    let explicit_name: str = "".clone()
+    let spec_raw: str = "".clone()
+    if t.starts_with("github:") || t.starts_with("git:") || t.starts_with("git+") {
+        spec_raw = t.clone()
+    } else if bpkg.core.split_last(t.clone(), "@") is .Some(pair) {
+        let cand: str = pair.1.trim().clone()
+        if cand.starts_with("github:") || cand.starts_with("git:") || cand.starts_with("git+") || cand.contains("://") {
+            explicit_name = pair.0.trim().clone()
+            if cand.starts_with("github:") || cand.starts_with("git:") || cand.starts_with("git+") {
+                spec_raw = cand.clone()
+            } else {
+                spec_raw = "git:${cand}"
+            }
+        } else if t.contains("://") {
+            spec_raw = "git:${t}"
+        }
+    } else if t.contains("://") {
+        spec_raw = "git:${t}"
+    }
+    if spec_raw.len() == 0u64 {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "invalid git dependency spec \"${raw}\"" }
+    }
+    let parsed: bpkg.manifest.Dependency = bpkg.manifest.parse_dep_spec(spec_raw)?
+    let target: bpkg.manifest.PackageSpec = git_package_spec(home.clone(), parsed.constraint.clone(), parsed.git_ref.clone(), offline)?
+    if explicit_name.len() > 0u64 && target.name != explicit_name {
+        fail bpkg.core.AppError { kind: "manifest_error", message: "git dependency at ${parsed.constraint} is named \"${target.name}\", not \"${explicit_name}\"" }
+    }
+    bpkg.manifest.make_dependency(target.name.clone(), parsed.raw.clone())?
+}

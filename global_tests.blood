@@ -1,0 +1,133 @@
+namespace bpkg.global
+
+fn gcfg(home: str) -> bpkg.config.Config {
+    bpkg.config.Config { home: home.clone(), registry: "http://registry.test".clone(), token: "".clone(), token_explicit: false, offline: false, json: false, no_color: false }
+}
+
+fn build_pkg_dir(dir: str, name: str, version: str, bin_command: str) needs { std.sys.Fs, std.sys.Random } fails { bpkg.core.AppError } {
+    bpkg.core.fs_make_dir_all(dir.clone())?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "package.blood"), "Package {\n    name: \"${name}\"\n    version: \"${version}\"\n    entry: \"${name}.main\"\n}\n")?
+    let m = bpkg.manifest.default_manifest()
+    m.description = "global test package".clone()
+    m.bin.push(bpkg.manifest.BinEntry { command: bin_command.clone(), entry: "${name}.main" })
+    bpkg.manifest.save_manifest(dir.clone(), m)?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "main.blood"), "namespace ${name}\n\npub fn main() -> u8 { 0u8 }\n")?
+    bpkg.core.fs_write_text(bpkg.core.path_join(dir.clone(), "main_tests.blood"), "namespace ${name}\n\ntest \"ok\" { assert true }\n")?
+}
+
+fn add_registry_routes(src_dir: str, name: str, version: str, bin_command: str) needs { std.sys.Fs, http.ClientStubCtrl } fails { bpkg.core.AppError } {
+    let bytes: Vec<u8> = bpkg.archive.create_package_zip(src_dir.clone(), [])?
+    let integrity: str = bpkg.core.hash_bytes(bytes.clone())
+    let meta: bpkg.registry.VersionMeta = bpkg.registry.VersionMeta {
+        name: name.clone(),
+        version: version.clone(),
+        description: "global test package".clone(),
+        license: "MIT".clone(),
+        authors: [],
+        repository: "".clone(),
+        homepage: "".clone(),
+        keywords: [],
+        entry: "${name}.main".clone(),
+        bin: [bpkg.manifest.BinEntry { command: bin_command.clone(), entry: "${name}.main".clone() }],
+        dependencies: [],
+        dev_dependencies: [],
+        scripts: [],
+        blood: "".clone(),
+        integrity: integrity.clone(),
+        size: bytes.len(),
+        published_at: "2026-01-01T00:00:00Z".clone(),
+        publisher: "test".clone(),
+        yanked: false,
+    }
+    let info: str = bpkg.registry.package_info_to_json(bpkg.registry.PackageInfo {
+        name: name.clone(),
+        description: "global test package".clone(),
+        license: "MIT".clone(),
+        repository: "".clone(),
+        homepage: "".clone(),
+        keywords: [],
+        latest: version.clone(),
+        versions: [meta.clone()],
+    })
+    http.ClientStubCtrl.on_get("/api/v1/packages/${name}", 200u16, info)
+    http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/api/v1/packages/${name}/${version}/download" }, 200u16, bytes)
+}
+
+test "global install update conflict and uninstall lifecycle" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let root: str = bpkg.core.path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-glob-${bpkg.core.random_hex(6)}")
+        let home: str = bpkg.core.path_join(root.clone(), "home")
+        let cfg: bpkg.config.Config = gcfg(home.clone())
+        let exe: str = bpkg.core.path_join(root.clone(), "fake-bpkg.exe")
+        bpkg.core.fs_write_text(exe.clone(), "fake exe bytes")?
+        let foo_src: str = bpkg.core.path_join(root.clone(), "src/foo")
+        build_pkg_dir(foo_src.clone(), "foo", "1.0.0", "foo".clone())?
+        add_registry_routes(foo_src.clone(), "foo", "1.0.0", "foo".clone())?
+        let r: GlobalInstallResult = install_global(cfg.clone(), "foo".clone(), "latest".clone(), exe.clone(), false)?
+        assert r.changed && !r.already_installed && !r.updated
+        assert r.package.name == "foo" && r.package.version == "1.0.0"
+        assert r.package.bins.len() == 1u64 && r.package.bins[0].command == "foo"
+        let pkg_dir: str = bpkg.core.path_join(home.clone(), r.package.dir.clone())
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "package.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "main.blood"))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "main_tests.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "workspace.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(pkg_dir.clone(), "bloodpkg.lock"))
+        assert bpkg.core.fs_exists(shim_path(home.clone(), "foo".clone()))
+        let st: GlobalState = load_state(home.clone())?
+        assert st.packages.len() == 1u64 && find_package(st.clone(), "foo".clone()) is .Some(fp) && fp.version == "1.0.0"
+        assert find_bin(st.clone(), "foo".clone()) is .Some(pair) && pair.0.name == "foo"
+        assert list_global(home.clone())?.len() == 1u64
+        // Idempotent install and force reinstall.
+        let r2: GlobalInstallResult = install_global(cfg.clone(), "foo".clone(), "latest".clone(), exe.clone(), false)?
+        assert r2.already_installed && !r2.changed
+        let r3: GlobalInstallResult = install_global(cfg.clone(), "foo".clone(), "latest".clone(), exe.clone(), true)?
+        assert r3.changed && !r3.already_installed
+        // A conflicting bin command from another package is rejected.
+        let bar_src: str = bpkg.core.path_join(root.clone(), "src/bar")
+        build_pkg_dir(bar_src.clone(), "bar", "0.1.0", "foo".clone())?
+        add_registry_routes(bar_src.clone(), "bar", "0.1.0", "foo".clone())?
+        let conflict: Result<GlobalInstallResult, bpkg.core.AppError> = try install_global(cfg.clone(), "bar".clone(), "latest".clone(), exe.clone(), false)
+        match conflict {
+            .Err(e) => assert e.kind == "already_exists" && e.message.contains("foo") && e.message.contains("bar"),
+            .Ok(_) => assert false,
+        }
+        // Reserved command names are rejected locally.
+        let resv_src: str = bpkg.core.path_join(root.clone(), "src/resv")
+        build_pkg_dir(resv_src.clone(), "resv", "0.1.0", "bpkg".clone())?
+        add_registry_routes(resv_src.clone(), "resv", "0.1.0", "bpkg".clone())?
+        let resv: Result<GlobalInstallResult, bpkg.core.AppError> = try install_global(cfg.clone(), "resv".clone(), "latest".clone(), exe.clone(), false)
+        match resv {
+            .Err(e) => assert e.kind == "manifest_error" && e.message.contains("reserved"),
+            .Ok(_) => assert false,
+        }
+        // Update to a new version replaces the package directory.
+        let foo2_src: str = bpkg.core.path_join(root.clone(), "src/foo2")
+        build_pkg_dir(foo2_src.clone(), "foo", "1.1.0", "foo".clone())?
+        http.ClientStubCtrl.clear_routes()
+        add_registry_routes(foo2_src.clone(), "foo", "1.1.0", "foo".clone())?
+        let ups: Vec<GlobalInstallResult> = update_global(cfg.clone(), "".clone(), exe.clone())?
+        assert ups.len() == 1u64 && ups[0].updated && ups[0].package.version == "1.1.0" && ups[0].previous_version == "1.0.0"
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(home.clone(), "global/packages/foo/1.0.0/package.blood"))
+        assert bpkg.core.fs_exists(bpkg.core.path_join(home.clone(), "global/packages/foo/1.1.0/package.blood"))
+        let st2: GlobalState = load_state(home.clone())?
+        assert find_package(st2.clone(), "foo".clone()) is .Some(fp2) && fp2.version == "1.1.0"
+        // Uninstall removes state, package tree and shim.
+        let un: GlobalUninstallResult = uninstall_global(cfg.clone(), "foo".clone())?
+        assert un.name == "foo" && un.version == "1.1.0" && un.removed_bins.contains("foo".clone())
+        assert !bpkg.core.fs_exists(shim_path(home.clone(), "foo".clone()))
+        assert !bpkg.core.fs_exists(bpkg.core.path_join(home.clone(), "global/packages/foo"))
+        assert load_state(home.clone())?.packages.len() == 0u64
+        let missing: Result<GlobalUninstallResult, bpkg.core.AppError> = try uninstall_global(cfg.clone(), "foo".clone())
+        match missing {
+            .Err(e) => assert e.kind == "not_found",
+            .Ok(_) => assert false,
+        }
+        let ex: Result<u8, bpkg.core.AppError> = try global_exec(cfg.clone(), "foo".clone(), [])
+        match ex {
+            .Err(e) => assert e.kind == "not_found",
+            .Ok(_) => assert false,
+        }
+        bpkg.core.fs_remove_tree(root.clone())?
+    }
+}

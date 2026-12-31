@@ -1,0 +1,92 @@
+namespace bpkg.core
+
+test "core string helpers" {
+    let pair = split_once("demo@^1.2.3", "@") ?? ("", "")
+    assert pair.0 == "demo" && pair.1 == "^1.2.3"
+    let last = split_last("git:https://host/a.git#v1", "#") ?? ("", "")
+    assert last.0 == "git:https://host/a.git" && last.1 == "v1"
+    assert trim_prefix("path:../x", "path:") == "../x"
+    assert trim_suffix("foo.blood", ".blood") == "foo"
+    let ws = split_ws("  a   b\tc ")
+    assert ws.len() == 3u64 && ws[0] == "a" && ws[2] == "c"
+    assert u64_str(12345u64) == "12345"
+    assert parse_u64("42") == .Some(42u64)
+    assert parse_u64("x") == .None
+    assert pad_right("ab", 5u64) == "ab   "
+}
+
+test "core path helpers" {
+    assert slash("a\\b\\c") == "a/b/c"
+    assert path_join("a/b", "c") == "a/b/c"
+    assert path_join("a/b/", "c") == "a/b/c"
+    assert path_join("a/b", "C:/x") == "C:/x"
+    assert path_basename("C:/x/y.blood") == "y.blood"
+    assert path_dirname("C:/x/y.blood") == .Some("C:/x")
+    assert path_dirname("y.blood") == .None
+    assert clean_rel("a/./b/../c") == "a/c"
+    assert clean_rel("../a/b") == "../a/b"
+    assert path_rel("C:/work/app", "C:/work/app/.bloodpkg/deps/foo") == ".bloodpkg/deps/foo"
+    assert path_rel("C:/work/app", "C:/work/shared") == "../shared"
+    assert strip_exe("bpkg.EXE") == "bpkg"
+}
+
+test "core name validation" {
+    assert is_valid_registry_name("demo")
+    assert is_valid_registry_name("demo_lib")
+    assert !is_valid_registry_name("Demo")
+    assert !is_valid_registry_name("my-lib")
+    assert !is_valid_registry_name("con")
+    assert is_valid_package_name("my.lib")
+    assert is_valid_package_name("my_lib")
+    assert !is_valid_package_name("2fast")
+    assert is_valid_bin_name("hello")
+    assert !is_valid_bin_name("-bad")
+    assert is_valid_entry("app.main")
+    assert is_valid_entry("src/tool.blood")
+    assert !is_valid_entry("../evil")
+    assert !is_valid_entry("-x")
+    assert is_reserved_command("blood")
+    assert is_reserved_command("BPKG")
+    assert !is_reserved_command("hello")
+}
+
+test "core JSON helpers" {
+    let escaped = json_escape("a\"b\\c\nd")
+    assert escaped == "a\\\"b\\\\c\\nd"
+    let text = "{\"name\":\"demo\",\"deps\":{\"a\":\"^1.0.0\"},\"n\":7,\"ok\":true,\"list\":[\"x\",\"y\"]}"
+    let v = parse_json(text)?
+    assert jstr(v, "name") == "demo"
+    assert ju64(v, "n") == 7u64
+    assert jbool(v, "ok")
+    let deps = jstr_map(v, "deps")
+    assert deps.len() == 1u64 && deps[0].0 == "a" && deps[0].1 == "^1.0.0"
+    let list = jstr_list(v, "list")
+    assert list.len() == 2u64 && list[1] == "y"
+    assert json_str_map([("b", "2"), ("a", "1")]) == "{\"a\": \"1\", \"b\": \"2\"}"
+    assert json_str_list(["a", "b"]) == "[\"a\", \"b\"]"
+    let bad = try parse_json("{nope")
+    assert bad is .Err
+}
+
+test "core hashing and atomic writes" {
+    provide { std.sys.Host } {
+        let h1 = hash_text("hello")
+        assert h1.starts_with("blake3-") && h1.len() == 71u64
+        assert h1 == hash_text("hello")
+        assert h1 != hash_text("hello!")
+        assert is_valid_integrity(h1)
+        let dir = path_join(std.sys.Env.var("TEMP") ?? "/tmp", "bpkg-core-test-${random_hex(6)}")
+        let file = path_join(dir, "sub/a.txt")
+        fs_write_atomic(file, "one")?
+        assert fs_read_text(file)? == "one"
+        fs_write_atomic(file, "two")?
+        assert fs_read_text(file)? == "two"
+        fs_write_text(path_join(dir, "b.txt"), "bee")?
+        let h = hash_dir(dir)?
+        let copy = "${dir}-copy"
+        fs_copy_tree(dir, copy)?
+        assert hash_dir(copy)? == h
+        fs_remove_tree(dir)?
+        fs_remove_tree(copy)?
+    }
+}
